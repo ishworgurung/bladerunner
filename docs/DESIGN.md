@@ -26,6 +26,66 @@ It protects a single host or edge router. It does not scrub traffic in the
 cloud, and it does not read packet contents (more on that in
 [section 11](#11--limits-and-honest-trade-offs)).
 
+### 1.1 Why bladerunner is needed
+
+Every machine with a public address can be flooded, but good protection is not
+spread evenly. Large companies can buy it. Many others run game and voice
+servers, DNS, small hosting platforms, community projects or a single VPS, and
+are left with a few imperfect choices:
+
+* **A CDN or cloud proxy** works well for websites. It is a poorer fit for
+  custom UDP protocols, and it puts a third party in the path of the traffic.
+* **A scrubbing service** can absorb floods larger than your link, but its cost
+  and setup can be hard to justify for a small operator.
+* **A host firewall with hand-written rules** is free, but somebody has to be
+  awake, recognise the attack and write the right rule while it is happening.
+
+Linux already contains what is needed to do better. XDP can discard a packet in
+the network driver, before the kernel spends real effort on it. What has been
+missing for many operators is a practical way to use it without writing kernel
+code. Bladerunner aims to be that: one binary and one YAML file that learn what
+normal looks like, react on their own and start in dry-run.
+
+**Filtering like this should be an ordinary part of running a Linux server, as
+routine as a firewall.** It should not depend on the size of your budget. That is
+why bladerunner is open source under the MIT license, runs on the hardware you
+already have and sends no traffic to anyone else. If you run something on the
+public internet, try it in dry-run and see what it would have dropped.
+
+It complements upstream protection rather than replacing it. No program on the
+host can help once the link in front of it is full. Bladerunner is also still
+experimental: [STATUS.md](STATUS.md) lists what has and has not been tested.
+
+### 1.2 Where it came from
+
+Bladerunner is the latest version of an idea its author has built and run many
+times. Each generation moved the decision to drop closer to the network card.
+
+| Generation | Built with | Where traffic is dropped | What pushed the next step |
+|---|---|---|---|
+| 1 | nginx + Lua + Redis | In the web server | It could judge whole HTTP requests, but the machine had already paid for the packet, the connection and the request. It could only protect HTTP. |
+| 2 | `ipset` | In the kernel firewall | Dropping was much cheaper and covered every protocol, but a set only matches what is put in it. Something else had to decide which addresses were bad, and an address list is weak against forged sources. |
+| 3 | XDP/eBPF (bladerunner) | In the network driver | |
+
+The first generation dates from before products such as **Signal Sciences** were
+available at scale. Defending a busy site at the application layer often meant
+building it yourself: Lua inside nginx made the decision, and Redis shared
+counters and block lists between servers.
+
+Those earlier systems still show in the design:
+
+* **Shared lists in Redis** remain, as an option. The difference is that Redis is
+  no longer consulted while handling traffic. The daemon copies the lists into the
+  kernel, so a slow or dead Redis cannot slow down or stop the filter.
+* **Fast address sets** remain, as the allow, block and protect lists. Entries can
+  now expire by themselves inside the kernel.
+* **Deciding what to block** is now built in. The daemon detects the attack and can
+  describe it by the shape of its packets, not only by who appears to have sent them.
+
+Moving down the stack has a cost: bladerunner cannot see HTTP requests, as the
+first generation could. Abusive logins, scraping and similar attacks still need
+protection at the application layer, and the two work well together.
+
 ## 2. 🧱 The big picture: a fast kernel half and a smart userspace half
 
 The design splits the work in two, because the two jobs have opposite needs.
@@ -620,7 +680,7 @@ being filtered, so everything they might consult must already be in place.
 
 Settings live in YAML ([bladerunner.yaml](../configs/bladerunner.yaml),
 loaded by [config.go](../internal/config/config.go)) and fall into four
-groups.
+groups. [CONFIGURATION.md](CONFIGURATION.md) explains every setting.
 
 | Group | Examples | Runs in |
 |---|---|---|

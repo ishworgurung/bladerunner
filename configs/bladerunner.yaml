@@ -1,103 +1,207 @@
-# bladerunner example configuration. Every key is optional; omitted keys use
-# the built-in defaults (see internal/config/config.go). Unknown keys are an
-# error, so a typo cannot silently disable a protection.
+# bladerunner example configuration.
+#
+# To get started, set `interface` and put your own address in `allowlist`.
+# Everything else below is the built-in default, so you can delete any line you
+# do not want to change. A misspelled key is an error, never silently ignored.
+#
+# Full reference, with the reasoning and pitfalls: docs/CONFIGURATION.md
+#
+# "Source" = who SENT the packet. "Destination" = who it is addressed TO.
+# pps = packets per second.
 
-# --- Where to attach --------------------------------------------------
+# =============================================================================
+# Where and how to run
+# =============================================================================
+
+# Network interface to filter. Only packets ARRIVING on it are checked; outgoing
+# packets never are. Required (here or with --iface). List yours with `ip link`.
 interface: eth0
-mode: native          # native = driver XDP; generic = slower, works on any NIC/veth
-dry_run: true         # classify and count, never drop. Flip with `bladerunner dryrun off`
-persist: false        # true: XDP stays attached if the daemon dies (fail-safe vs fail-open, see docs/OPERATIONS.md)
+
+# native  = runs inside the NIC driver. Fast. Fails to start if the driver
+#           does not support it; it never falls back to generic by itself.
+# generic = works on any interface but is much slower. For labs and testing.
+mode: native
+
+# true  = count what WOULD be dropped, but drop nothing.
+# false = really drop packets.
+# Switch a running instance with `bladerunner dryrun on|off`.
+dry_run: true
+
+# What happens to the filter when the daemon stops:
+# false = filter is removed, all traffic flows unfiltered.
+# true  = filter stays active until you run `bladerunner detach`.
+persist: false
+
+# Where the CLI finds the running instance. Must be on a BPF filesystem.
+# If you change it, pass the same path to every CLI command with --pin.
 pin_dir: /sys/fs/bpf/bladerunner
+
+# Address that serves Prometheus metrics at /metrics. "" turns it off.
+# There is no authentication, so keep it on localhost or a private network.
 metrics: 127.0.0.1:9100
 
-# Destinations to defend. Empty = filter everything arriving on the interface.
-# When set, traffic to any other destination is untouched.
-# --- Scope: what to defend and whom to trust ---------------------------
-protected:
-  - 203.0.113.0/24
-  - 2001:db8:100::/48
+# =============================================================================
+# Who to defend, who to trust, who to block
+# =============================================================================
+# Entries are ranges (198.51.100.0/24) or single addresses (198.51.100.7).
+# Order of checks: allowlist, then protected, then blocklist, then the rest.
 
-# Sources that are never filtered (monitoring, upstream, your own ranges).
-# ALWAYS put your management and upstream addresses here before going live.
-allowlist:
-  - 192.0.2.10/32
+# DESTINATIONS to defend: your own server addresses, not your visitors'.
+# []        = defend everything arriving on the interface. Right for one server.
+# non-empty = filter ONLY traffic to these addresses. Traffic to any other
+#             address passes unchecked, even from a blocklisted source.
+# If you fill this in, include every address you want defended, IPv4 AND IPv6.
+protected: []
+# protected:
+#   - 203.0.113.10/32        # example only: replace with YOUR server's address
+#   - 2001:db8:100::/48      # example only
 
-# Sources that are always dropped.
+# SOURCES that skip every filter. Always wins over the blocklist.
+# Add the address you administer the server from BEFORE setting dry_run: false,
+# or you can lock yourself out.
+allowlist: []
+# allowlist:
+#   - 192.0.2.10/32          # example only: replace with YOUR admin address
+
+# SOURCES that are always dropped, whatever they send.
+# To block while running: `bladerunner block 198.51.100.0/24 --ttl 1h`
 blocklist: []
 
-# UDP reflection sources: source port -> minimum L3 length to drop (0 = any).
-# Remove port 53 if this host is a recursive resolver that needs replies,
-# and 123 if it is an NTP client.
-# --- Static hygiene filters -----------------------------------------
+# =============================================================================
+# Fixed filters: always on, attack or not
+# =============================================================================
+
+# Reflection attacks: attackers trick public servers (DNS, NTP, ...) into sending
+# large replies to you. Those replies come FROM a well-known UDP source port.
+#
+#   source port: size    drop UDP packets from this port that are this many bytes
+#                        or larger (IP header included). 0 = drop any size.
+#
+# These entries are MERGED with the built-in list, which is the list below.
+# Deleting a line, or writing {}, does NOT turn that port off. Instead:
+#   one port off:   set it to 65535, for example `53: 65535`
+#   all ports off:  write `amp_ports:` with nothing after it
 amp_ports:
-  19: 0
-  123: 200
-  161: 200
-  389: 200
-  1900: 300
-  11211: 0
-  53: 512
+  11: 0         # systat
+  17: 0         # quote of the day
+  19: 0         # chargen
+  53: 512       # DNS. Large replies to this host's OWN lookups are dropped too;
+                # use 65535 if this host is a DNS resolver.
+  69: 0         # TFTP
+  111: 0        # portmapper / RPC
+  123: 200      # NTP. Normal time-sync replies are smaller, so they pass.
+  137: 0        # NetBIOS
+  161: 200      # SNMP. Raise it if this host polls SNMP devices.
+  389: 200      # CLDAP
+  1900: 300     # SSDP / UPnP
+  3702: 0       # WS-Discovery
+  5353: 0       # mDNS
+  11211: 0      # memcached
 
-drop_fragments: true  # fragments rarely appear in legitimate traffic at the edge; disable if you carry tunnels
-sanity: true          # drop NULL / SYN+FIN / SYN+RST and port-0 TCP/UDP
+# Drop packets that were split into IP fragments (every piece, first included).
+# Set to false if you carry tunnels or VPNs, or expect large UDP messages.
+drop_fragments: true
+
+# Drop packets no normal software sends: TCP with no flags, SYN+FIN or SYN+RST,
+# TCP to or from port 0, and UDP to port 0.
+sanity: true
+
+# =============================================================================
+# Rate limits: how much ONE source may send
+# =============================================================================
+
+# Turns the `limits` below on or off.
 rate_limit: true
-sample_rate: 128      # 1-in-N packets are sent to userspace for analysis
 
-# Per-source-address token buckets (IPv6: per /64). pps 0 = unlimited.
-# Tune "normal" to ~10x your legitimate per-client peak.
-# --- Per-source rate limits -------------------------------------------
+# Each source address gets its own allowance for each type of traffic. For IPv6,
+# a whole /64 network shares one allowance.
+#   pps   = sustained packets per second allowed. 0 = unlimited.
+#   burst = extra packets allowed at once after a quiet period.
+#
+#   syn  = new TCP connection attempts
+#   udp  = UDP, except DNS queries
+#   dns  = UDP sent TO port 53 (queries to a DNS server you run)
+#   icmp = ping and other ICMP
+#   any  = everything else, including established TCP connections
 limits:
+  # Used normally. Aim for about 10x what your busiest real client sends.
+  # Many users can share one address (offices, mobile networks).
   normal:
     syn:  {pps: 2000,  burst: 4000}
     udp:  {pps: 20000, burst: 40000}
     dns:  {pps: 2000,  burst: 4000}
     icmp: {pps: 200,   burst: 400}
-  attack:               # applied automatically while an attack is detected
+    any:  {pps: 0,     burst: 0}
+  # Replaces `normal` for EVERY source while an attack is detected (see `detect`).
+  attack:
     syn:  {pps: 200,   burst: 400}
     udp:  {pps: 2000,  burst: 4000}
     dns:  {pps: 200,   burst: 400}
     icmp: {pps: 20,    burst: 40}
+    any:  {pps: 0,     burst: 0}
 
-# --- Adaptive behaviour: all of this runs in the daemon, not in the kernel ---
+# =============================================================================
+# Automatic detection and response
+# =============================================================================
+
+# Send 1 in N packets to the daemon for analysis. Lower = more accurate, more CPU.
+# `fingerprint` and `heavy_hitter` need it. 0 = off (only if both are disabled).
+sample_rate: 128
+
+# Decides WHEN there is an attack, from the total packets arriving per second.
+# An attack starts when the rate is above BOTH:
+#   - trigger_factor x the learned normal rate, and
+#   - min_pps
 detect:
-  interval: 1s
-  alpha: 0.05            # baseline EWMA weight
-  trigger_factor: 3      # attack when offered pps > baseline * 3 ...
-  min_pps: 100000        # ... and > this absolute floor. Set to ~2x your busiest normal second.
-  release_after: 30s     # must stay quiet this long to leave attack mode
+  interval: 1s           # how often to measure and react (minimum 100ms)
+  alpha: 0.05            # how fast "normal" adapts, above 0 up to 1. Higher = faster.
+  trigger_factor: 3      # 3 = three times normal. Must be above 1.
+  min_pps: 100000        # never call it an attack below this total rate. Set it to
+                         # about 2x your busiest normal second.
+  release_after: 30s     # the attack ends once the rate has stayed below 70% of the
+                         # trigger level for this long
 
+# DURING an attack: find what the attack packets have in common (protocol, port,
+# size, TTL, TCP flags) and filter that pattern, whichever address it comes from.
+#   pattern not seen in normal traffic  -> dropped
+#   pattern seen, but far above normal  -> limited to a total rate
 fingerprint:
   enabled: true
-  min_tuple_pps: 20000   # a traffic signature must exceed this rate...
-  min_share: 0.10        # ...and this share of all traffic to become a rule
-  rate_factor: 2         # known signatures are limited to baseline * 2
-  min_rate_pps: 1000
-  baseline_alpha: 0.1
-  rule_ttl: 2m           # rules expire in-kernel even if the daemon dies
+  min_tuple_pps: 20000   # ignore patterns below this many packets per second...
+  min_share: 0.10        # ...or below this share of traffic (0.10 = 10%)
+  rate_factor: 2         # known patterns are limited to this many times their normal rate
+  min_rate_pps: 1000     # ...but never to less than this, shared by all senders
+  baseline_alpha: 0.1    # how fast each pattern's "normal" adapts, above 0 up to 1
+  rule_ttl: 2m           # a rule expires this long after its pattern was last seen attacking
 
+# AT ANY TIME, attack or not: temporarily block a single source that sends too much.
+# This adds blocklist entries even in dry-run (nothing is dropped until you enforce).
 heavy_hitter:
   enabled: true
-  pps: 20000             # a single source above this for `windows` consecutive intervals...
-  windows: 3
-  block_ttl: 10m         # ...is blocked for this long
-  max_per_tick: 256
+  pps: 20000             # block a source sending at least this much...
+  windows: 3             # ...for this many `detect.interval`s in a row
+  block_ttl: 10m         # how long the block lasts
+  max_per_tick: 256      # most sources to block per interval, as a safety limit
 
-# --- Optional: shared allow/block lists in Redis (off by default) -------------
-# One Redis key per CIDR range, named "<key_prefix>:<list>:<cidr>", where <list> is
-# "allow" or "block":   SET bladerunner:block:203.0.113.0/24 "port scanner" EX 3600
-# The key's Redis TTL becomes the in-kernel TTL (no TTL = permanent until deleted).
-# Redis is read-only here and never in the packet path. If it is down, the last
-# known lists stay in force (fail-open) and bladerunner_redis_up drops to 0.
-# Block ranges broader than /8 (IPv4) or /16 (IPv6) are refused as a safety net.
+# =============================================================================
+# Optional: allow and block lists shared between hosts through Redis
+# =============================================================================
+# One Redis key per range, named <key_prefix>:<allow|block>:<range>. Example:
+#   SET bladerunner:block:203.0.113.0/24 "port scanner" EX 3600
+# The key's expiry is the block's expiry; no expiry = until the key is deleted.
+# If Redis is down, the entries already loaded stay in force.
+# Block ranges broader than /8 (IPv4) or /16 (IPv6) are refused.
+# Anyone who can write to this Redis can block traffic to your hosts.
 redis:
   enabled: false
-  addr: 127.0.0.1:6379
-  # username: bladerunner            # Redis 6+ ACL user (optional)
-  password_env: BLADERUNNER_REDIS_PASSWORD   # NAME of the env var holding the password
-  db: 0
-  tls: false
-  # ca_file: /etc/bladerunner/redis-ca.pem
+  addr: 127.0.0.1:6379   # host:port
+  # username: bladerunner            # Redis 6+ ACL user, if you use one
+  password_env: BLADERUNNER_REDIS_PASSWORD   # NAME of the environment variable that
+                                             # holds the password, not the password
+  db: 0                  # Redis database number
+  tls: false             # true = encrypt the connection and verify the server
+  # ca_file: /etc/bladerunner/redis-ca.pem   # CA to trust; default: system CAs
   key_prefix: bladerunner
-  poll_interval: 10s     # how often the lists are re-read
-  timeout: 2s            # per-operation network timeout
-  max_entries: 50000     # per list (allow is also capped at 1000 by the kernel map)
+  poll_interval: 10s     # how often to re-read the lists (minimum 1s)
+  timeout: 2s            # give up on a network operation after this long
+  max_entries: 50000     # most ranges to read per list. Allow is capped at 1000.
