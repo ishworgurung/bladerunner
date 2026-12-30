@@ -15,10 +15,14 @@ driver's receive path (`bpf/bladerunner.bpf.c`) plus a Go control plane that
 watches sampled traffic, detects attacks, and pushes fingerprint rules and
 source blocks into BPF maps at runtime. The CLI is `bladerunner`.
 
+Why it exists, and the nginx + Lua + Redis and `ipset` versions that came before
+it: [docs/DESIGN.md](docs/DESIGN.md#11-why-bladerunner-is-needed).
+
 > [!WARNING]
 > **Experimental.** bladerunner is early-stage software. It has only been
-> tested in generic (SKB) XDP mode on virtual machines, not on production
-> traffic or native-driver hardware. Run it in dry-run mode first, and see
+> tested on virtual machines (generic and native XDP on virtio-net, including
+> one brief run on a public VPS), not on production traffic or physical NICs.
+> Run it in dry-run mode first, and see
 > [docs/STATUS.md](docs/STATUS.md) for what is tested and what is not.
 
 | Layer | What it does |
@@ -43,7 +47,7 @@ make build         # compiles the BPF object, embeds it, builds ./bladerunner
 make test          # unit + kernel tests (verifier load, BPF_PROG_TEST_RUN)
 make e2e           # 30s loopback smoke test in generic mode
 
-cp configs/bladerunner.yaml my.yaml   # edit interface, protected, allowlist
+cp configs/bladerunner.yaml my.yaml            # set `interface`; add your address to `allowlist`
 sudo ./bladerunner run -c my.yaml              # starts in DRY-RUN
 sudo ./bladerunner status                      # see what WOULD be dropped
 sudo ./bladerunner dryrun off                  # enforce
@@ -51,6 +55,12 @@ sudo ./bladerunner dryrun off                  # enforce
 
 🔑 Put your management and upstream addresses in `allowlist` before turning
 dry-run off.
+
+🎯 Leave `protected: []` to defend everything arriving on the interface. If you
+list addresses there, they must be **your own**: traffic to any other address
+passes unfiltered.
+
+⚙️ Every setting is explained in [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
 
 ```
 bladerunner block 198.51.100.0/24 --ttl 1h     bladerunner list block
@@ -86,23 +96,29 @@ bladerunner detach                             # after a --persist run
 
 ```
 bpf/               XDP program + shared header
-cmd/bladerunner/            daemon and CLI
+cmd/bladerunner/   daemon and CLI
 internal/bpf/      loader, typed map access, kernel tests
 internal/detect/   attack detector, fingerprinting, heavy hitters (pure Go)
 internal/engine/   control loop
 internal/config/   YAML config
 internal/metrics/  Prometheus text exposition
 scripts/e2e_lo.sh  loopback end-to-end test
-docs/              ARCHITECTURE.md, DESIGN.md, OPERATIONS.md, BENCHMARKS.md (native vs generic), STATUS.md (tested / TODO)
+docs/              CONFIGURATION.md (every setting), ARCHITECTURE.md, DESIGN.md, OPERATIONS.md, BENCHMARKS.md (native vs generic), STATUS.md (tested / TODO)
 ```
 
 ## ✅ Status
 
 Verified on Linux 6.18 / clang 18: the program passes the verifier,
 `BPF_PROG_TEST_RUN` tests cover every verdict path, and the loopback e2e runs
-detection → rule install → block in XDP generic mode. **Not yet verified:** 🧪
-native mode on physical NICs (driver-specific), multi-queue throughput
-numbers, kernels older than ~5.15.
+detection → rule install → block in XDP generic mode.
+
+Native mode also works on a stock Ubuntu VM - Linux 7.0 (`virtio_net`, one queue pair).
+The kernel lists the program as driver mode (`xdp`, JITed).
+With a single queue the driver logs that `XDP_TX` and `XDP_REDIRECT` will use a
+slower locked mode; bladerunner uses neither.
+
+**Not yet verified:** 🧪 native mode on physical NICs (driver-specific),
+multi-queue throughput numbers, kernels older than ~5.15.
 
 ## 📄 License
 

@@ -1,5 +1,7 @@
 # 🔧 Operations
 
+Every setting in the YAML file is explained in [CONFIGURATION.md](CONFIGURATION.md).
+
 ## 🚦 Rollout
 
 1. `mode: generic` or `native`, `dry_run: true`. Run for at least a few days of
@@ -32,8 +34,9 @@ in production.
 
 `SIGHUP` re-reads the YAML: limits, amp ports, detector settings and new
 prefixes apply; **prefixes removed from the file are not removed** from the
-maps (use `bladerunner unblock` / `bladerunner unallow`). Interface, mode and pin dir need a
-restart.
+maps (use `bladerunner unblock` / `unallow` / `unprotect`). Some settings need a
+restart, and a reload also resets dry-run to the file's value and restarts
+learning: see [Changing settings while running](CONFIGURATION.md#changing-settings-while-running).
 
 ## 🚀 Running as a service (systemd)
 
@@ -104,9 +107,69 @@ target, is not tested yet.
 |---|---|
 | `attach ... operation not supported` | driver lacks native XDP: use `--mode generic` to test |
 | `verifier: ...` | kernel too old or a changed program; attach the log to an issue |
-| `... exists: another instance` | previous `--persist` run: `bladerunner detach` |
+| `... exists: another instance` | another instance is running, a previous `--persist` run, or leftovers from a crash or `kill -9`. If `pgrep bladerunner` shows nothing, run `bladerunner detach` |
+| nothing is ever dropped | dry-run is on (`bladerunner status`), or your address is missing from a non-empty `protected` list (the `unprotected` counter grows) |
+| a blocked source still gets through | it is also in `allowlist`, which always wins, or one of the two causes above |
 | everything dropped after enforcing | allowlist missing; `bladerunner dryrun on` immediately |
 | attack never detected | `detect.min_pps` above your real peak; check `bladerunner_offered_pps` |
+
+## 🆘 When a flood locks you out of SSH
+
+A server can be hit so hard that you cannot log in. Bladerunner can prevent this
+if it was **already running** before the attack and the network link is **not full**.
+
+**Why SSH stops working.** At very high packet rates, the kernel spends all its CPU
+time receiving packets, and `sshd` barely gets to run. Most of that work happens
+after the network driver hands a packet over: memory allocation, the firewall,
+connection tracking and the TCP stack. In native mode, bladerunner drops unwanted
+packets before any of it. See [BENCHMARKS.md](BENCHMARKS.md) for measurements.
+
+### Will it help?
+
+| What is overloaded | Does bladerunner help? |
+|---|---|
+| CPU, busy processing packets | **Yes.** This is what it is best at. |
+| Connection tracking table or SYN backlog | **Yes**, for the packets it drops. |
+| Network link or provider's port | **No.** Packets are lost before they reach the server. |
+| The physical host under a virtual server | **No.** That happens outside your VM. |
+| Packet rate too high even for XDP | **Partly.** The network card's queue overflows and loses packets at random, including SSH. |
+
+### Prepare before an attack
+
+1. **Run bladerunner from boot** with the [systemd unit](#-running-as-a-service-systemd).
+   Start in dry-run, then enforce. Installing it during an attack is difficult if you
+   cannot log in.
+2. **Allowlist a fixed admin address**, such as a bastion host or VPN. A home address
+   can change without warning.
+3. **Keep a second way in** that does not use the attacked interface: the provider's
+   console, IPMI or a private management network.
+4. **Set `detect.min_pps` for your server.** The default of 100,000 pps may be too high
+   for a small one, which could struggle before attack mode starts. See
+   [CONFIGURATION.md](CONFIGURATION.md#detect).
+5. **Alert on `bladerunner_attack`** from a separate monitoring server.
+6. **Know how to get upstream help**, such as your provider's DDoS filtering or
+   null-routing. Find out before you need it.
+
+Two limits to plan for:
+
+* **The allowlist does not give SSH priority.** It stops bladerunner from dropping your
+  packets, but they wait in the same queue as the flood.
+* **Forged source addresses weaken per-source limits**, because each address sends very
+  little. Fingerprint rules are the defence there, and they only start once an attack
+  has been detected.
+
+### If you are locked out now
+
+1. Log in through the provider's console or your management network.
+2. Run `mpstat -P ALL 1` (from the `sysstat` package) and read the `%soft` column, the
+   share of CPU time spent mostly on network packets. Check each CPU: one can be full
+   while the average looks fine.
+   * **`%soft` is high:** the CPU is overwhelmed by packets, and bladerunner can help.
+   * **The CPUs are mostly idle, but the network is unusable:** the link or something
+     upstream is probably full. Contact your provider.
+3. If bladerunner is running, check `bladerunner status`. If dry-run is on, nothing is
+   being dropped. Confirm that your admin address is in the allowlist
+   (`bladerunner list allow`), then run `bladerunner dryrun off`.
 
 ## 🗄️ Shared lists from Redis (optional)
 

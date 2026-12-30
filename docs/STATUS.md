@@ -68,7 +68,7 @@ riscv64). Items marked "not re-run" last passed on an earlier version of the cod
 git clone git@github.com:ishworgurung/bladerunner && cd bladerunner
 sudo apt install clang libbpf-dev linux-libc-dev golang
 make deps && make build && make test
-cp configs/bladerunner.yaml my.yaml    # set interface, protected, allowlist
+cp configs/bladerunner.yaml my.yaml    # set interface, allowlist
 sudo ./bladerunner run -c my.yaml               # starts in dry-run, nothing is dropped
 sudo ./bladerunner status                       # shows what would be dropped
 sudo ./bladerunner dryrun off                   # enforce
