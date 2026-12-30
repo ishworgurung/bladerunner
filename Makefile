@@ -75,6 +75,7 @@ lint: bpf
 	$(STATICCHECK) ./...
 	@if command -v actionlint >/dev/null; then actionlint; else echo "skipped: actionlint (not installed)"; fi
 	@if command -v ruff >/dev/null; then ruff check scripts && ruff format --check scripts; else echo "skipped: ruff (not installed)"; fi
+	@if command -v mypy >/dev/null; then mypy; else echo "skipped: mypy (not installed)"; fi
 	@if command -v yamllint >/dev/null; then yamllint .; else echo "skipped: yamllint (not installed)"; fi
 
 # Format all Go sources.

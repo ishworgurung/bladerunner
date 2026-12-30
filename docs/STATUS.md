@@ -8,7 +8,7 @@ riscv64). Items marked "not re-run" last passed on an earlier version of the cod
 
 | Check | Result |
 |---|---|
-| Static checks (`make lint`: `gofmt`, `go vet`, `staticcheck`, `shellcheck`, `actionlint`, `ruff`, `yamllint`; also a CI job) | Clean. `staticcheck` is run through `go run` at a pinned version, because a packaged binary built with an older Go fails on Go 1.27 code. `actionlint`, `ruff` and `yamllint` run when installed. `clang-tidy` only reports style noise on the BPF code. No Markdown linter is set up |
+| Static checks (`make lint`: `gofmt`, `go vet`, `staticcheck`, `shellcheck`, `actionlint`, `ruff`, `mypy`, `yamllint`; also a CI job) | Clean. `staticcheck` is run through `go run` at a pinned version, because a packaged binary built with an older Go fails on Go 1.27 code. `actionlint`, `ruff`, `mypy` and `yamllint` run when installed. `clang-tidy` only reports style noise on the BPF code. No Markdown linter is set up |
 | Go unit tests (`go test -race ./...`: detector, fingerprinting, heavy hitters, config, metrics, Redis feed) | Pass, including with the race detector. The kernel-loading tests in `internal/bpf` skip without root, so this run does not cover them |
 | Verifier accepts the XDP program | Yes, on the guest kernels 6.8 (x86-64, aarch64) and 7.0 (riscv64): the VM test loads and attaches it. The dedicated `TestVerifierComplexity` run is not re-run (needs root) |
 | Kernel-side tests (verifier load + `BPF_PROG_TEST_RUN`, `make test`) | **Not re-run.** 11/11 passed earlier (block, allow, TTL expiry, dry-run, amplification ports, fragments, bad TCP flags, fingerprint rules, rate limits, IPv6, sampling), before the rename to `bladerunner`, the Redis feed and later changes. Needs root |

@@ -7,3 +7,4 @@
 /internal/bpf/*.bpf.o
 __pycache__/
 /.vscode/
+configs/my.yaml
