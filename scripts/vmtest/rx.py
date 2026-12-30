@@ -23,19 +23,22 @@ for port in ports:
     s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 8 << 20)
     s.bind(("0.0.0.0", port))
     s.setblocking(False)
-    sel.register(s, selectors.EVENT_READ, port)
+    # Keep the socket in the registration data: the selector's own `fileobj` is typed as
+    # "int or anything with fileno()", which has no recvfrom().
+    sel.register(s, selectors.EVENT_READ, (s, port))
 
-counts = {}
+counts: dict[str, int] = {}
 last = 0.0
 while True:
     for key, _ in sel.select(timeout=0.2):
+        sock, port = key.data
         # Drain everything queued on this socket in one go.
         while True:
             try:
-                _, (ip, sport) = key.fileobj.recvfrom(65535)
+                _, (ip, sport) = sock.recvfrom(65535)
             except BlockingIOError:
                 break
-            k = f"{ip}:{sport}:{key.data}"
+            k = f"{ip}:{sport}:{port}"
             counts[k] = counts.get(k, 0) + 1
     now = time.time()
     if now - last >= 0.25:
