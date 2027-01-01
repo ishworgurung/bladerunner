@@ -25,40 +25,30 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	"github.com/ishworgurung/bladerunner/internal/cidr"
 	"github.com/ishworgurung/bladerunner/internal/config"
 	"github.com/ishworgurung/bladerunner/internal/metrics"
+	"github.com/ishworgurung/bladerunner/internal/reconcile"
 )
 
 // Lists are the sets that can be fed from Redis. "protect" is deliberately not
 // one of them: it switches a global filtering mode, so it stays YAML-only.
 var Lists = []string{"allow", "block"}
 
-// Safety floors for BLOCK entries. A mistaken "0.0.0.0/0" or "10.0.0.0/4" in a
-// shared list would otherwise cut off most of the Internet, so such broad ranges
-// are refused. (Allow entries are not restricted: allowing more is the safe side.)
-const (
-	minBlockBitsV4 = 8
-	minBlockBitsV6 = 16
-	// The in-kernel allow tables hold 1024 entries per family.
-	maxAllowEntries = 1000
-)
+// The in-kernel allow tables hold 1024 entries per family.
+const maxAllowEntries = 1000
 
 // Sink is where entries go. *bpf.Objects implements it; tests use a fake.
-type Sink interface {
-	PutPrefix(set string, p netip.Prefix, ttl time.Duration) error
-	DelPrefix(set string, p netip.Prefix) error
-}
+type Sink = reconcile.Sink
 
 // Feed is one running Redis mirror.
 type Feed struct {
-	cfg    config.Redis
-	rdb    *redis.Client
-	sink   Sink
-	log    *slog.Logger
-	static func(set string) []netip.Prefix // YAML-owned prefixes: never deleted by the feed
+	cfg config.Redis
+	rdb *redis.Client
+	rec *reconcile.Reconciler // owns the kernel entries, shared with the other feeds
+	log *slog.Logger
 
 	mu      sync.Mutex
-	managed map[string]map[netip.Prefix]bool // entries this feed put, by list
 	up      bool
 	failing bool
 	st      stats
@@ -70,9 +60,14 @@ type stats struct {
 	entries                                      map[string]int
 }
 
-// New builds a feed. It does not contact Redis (the connection is lazy), so a
-// Redis that is down at startup cannot prevent the daemon from starting.
+// New builds a feed that is the only source of its entries.
 func New(c config.Redis, sink Sink, log *slog.Logger, static func(set string) []netip.Prefix) (*Feed, error) {
+	return NewShared(c, reconcile.New(sink, log, static), log)
+}
+
+// NewShared builds a feed that shares rec with other sources. It does not contact Redis (the connection is lazy), so a
+// Redis that is down at startup cannot prevent the daemon from starting.
+func NewShared(c config.Redis, rec *reconcile.Reconciler, log *slog.Logger) (*Feed, error) {
 	opt := &redis.Options{
 		Addr: c.Addr, Username: c.Username, DB: c.DB,
 		DialTimeout: c.Timeout, ReadTimeout: c.Timeout, WriteTimeout: c.Timeout,
@@ -96,12 +91,8 @@ func New(c config.Redis, sink Sink, log *slog.Logger, static func(set string) []
 		}
 		opt.TLSConfig = t
 	}
-	if static == nil {
-		static = func(string) []netip.Prefix { return nil }
-	}
-	return &Feed{cfg: c, rdb: redis.NewClient(opt), sink: sink, log: log, static: static,
-		managed: map[string]map[netip.Prefix]bool{"allow": {}, "block": {}},
-		st:      stats{entries: map[string]int{}}}, nil
+	return &Feed{cfg: c, rdb: redis.NewClient(opt), rec: rec, log: log,
+		st: stats{entries: map[string]int{}}}, nil
 }
 
 // Close releases the Redis connection.
@@ -231,83 +222,29 @@ func (f *Feed) read(ctx context.Context, list string) (map[netip.Prefix]time.Dur
 }
 
 // parse turns the CIDR part of a key into a masked prefix, applying the safety
-// floor for block entries. A bare address becomes a /32 or /128.
+// floor for block entries. (Allow entries are not restricted: allowing more is the
+// safe side.)
 func parse(list, s string) (netip.Prefix, bool) {
-	p, err := netip.ParsePrefix(s)
-	if err != nil {
-		a, aerr := netip.ParseAddr(s)
-		if aerr != nil {
-			return netip.Prefix{}, false
-		}
-		p = netip.PrefixFrom(a, a.BitLen())
-	}
-	// IPv4-mapped IPv6 (::ffff:a.b.c.d/n) is stored in the IPv4 trie, where IPv4
-	// packets are looked up: unmap it and shift the prefix length to match.
-	if a := p.Addr(); a.Is4In6() {
-		if p.Bits() < 96 {
-			return netip.Prefix{}, false
-		}
-		p = netip.PrefixFrom(a.Unmap(), p.Bits()-96)
-	}
-	p = p.Masked()
-	if !p.IsValid() {
+	p, ok := cidr.Parse(s)
+	if !ok || list == "block" && cidr.TooBroad(p) {
 		return netip.Prefix{}, false
-	}
-	if list == "block" {
-		if (p.Addr().Is4() && p.Bits() < minBlockBitsV4) || (p.Addr().Is6() && p.Bits() < minBlockBitsV6) {
-			return netip.Prefix{}, false
-		}
 	}
 	return p, true
 }
 
-// apply writes the desired state to the sink and removes entries that this feed
-// added earlier but that are no longer in Redis. It never removes an entry that
-// the YAML config also lists.
+// apply hands the desired state to the reconciler, which removes entries that are no
+// longer in Redis and that no other source lists. It never removes an entry that the
+// YAML config also lists.
 func (f *Feed) apply(want map[string]map[netip.Prefix]time.Duration, invalid, truncated uint64) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	var putErrs uint64
 	for _, list := range Lists {
-		static := map[netip.Prefix]bool{}
-		for _, p := range f.static(list) {
-			static[p] = true
-		}
-		for p, ttl := range want[list] {
-			// A prefix the YAML also lists is permanent there; a Redis TTL must not shorten it.
-			if static[p] {
-				continue
-			}
-			// A permanent entry that is already installed needs no rewrite.
-			if ttl == 0 && f.managed[list][p] {
-				continue
-			}
-			if err := f.sink.PutPrefix(list, p, ttl); err != nil {
-				putErrs++
-				f.log.Warn("redis feed: put failed", "list", list, "prefix", p, "err", err)
-				continue
-			}
-			f.managed[list][p] = ttl == 0
-		}
-		for p := range f.managed[list] {
-			if _, still := want[list][p]; still {
-				continue
-			}
-			if !static[p] {
-				if err := f.sink.DelPrefix(list, p); err != nil {
-					putErrs++
-					f.log.Warn("redis feed: delete failed", "list", list, "prefix", p, "err", err)
-					continue
-				}
-			}
-			delete(f.managed[list], p)
-		}
+		f.st.putErrors += uint64(f.rec.Update("redis", list, want[list]))
 		f.st.entries[list] = len(want[list])
 	}
 	f.st.syncs++
 	f.st.invalid += invalid
 	f.st.truncated += truncated
-	f.st.putErrors += putErrs
 	f.st.lastOK = time.Now()
 	f.up = true
 }

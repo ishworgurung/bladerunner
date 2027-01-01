@@ -292,8 +292,8 @@ func TestOutageFailsOpenAndRecovers(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if out, err := exec.Command("docker", "stop", "-t", "0", srv.name).CombinedOutput(); err != nil {
-		t.Fatalf("stop: %v %s", err, out)
+	if out, err := exec.Command("docker", "kill", srv.name).CombinedOutput(); err != nil { // not "stop": Redis would save its data first
+		t.Fatalf("kill: %v %s", err, out)
 	}
 	start := time.Now()
 	for i := 0; i < 3; i++ {
