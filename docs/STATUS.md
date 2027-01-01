@@ -36,6 +36,103 @@ Rows dated 2027-01-01 were run on the code with the faster blocklist lookup. The
 - [ ] **Kernels older than ~5.15.** Native attach on virtio-net also needs a kernel that tolerates a single queue pair (the tested 6.8 and 7.0 do).
 - [ ] **Soak run in dry-run on production traffic** for a few days.
 
+## 🛰️ Central control plane (proposed, not built)
+
+**Goal:** run bladerunner on many hosts and manage them from one place: see every host, change
+one host or a group, update feeds and lists, and upgrade the binary, all from a dashboard.
+
+Today each host is managed on its own, through its YAML file, the CLI and `/metrics`. Only
+Redis and the public blocklists are shared. Elsewhere in these docs "control plane" means the
+Go daemon on one host; here it is always the **central** control plane.
+
+```mermaid
+flowchart LR
+    OP["Operator"] --> UI["Dashboard and API"]
+    subgraph CC["Central control plane"]
+        UI --> ST["Hosts, groups, config versions, audit log"]
+        FD["Feed downloader"] --> ST
+    end
+    PUB["Blocklist publishers"] --> FD
+    A1["Agent: host 1"] -->|"outbound mTLS"| CC
+    A2["Agent: host 2"] -->|"outbound mTLS"| CC
+    A3["Agent: host N"] -->|"outbound mTLS"| CC
+```
+
+### How it works
+
+It stays one binary with two new modes (the names are proposals):
+
+| Mode | Command | Job |
+|---|---|---|
+| Agent | `bladerunner run --control-plane https://...` | Filters as today, and also reports to the central control plane and applies what it sends |
+| Central control plane | `bladerunner control-plane` | Serves the dashboard, the API and the agents |
+
+- **Agents connect out.** They keep an HTTPS connection open to the central control plane, so a
+  host needs no new open port and can sit behind NAT.
+- **Desired state, not commands.** The central control plane publishes a numbered config version
+  for each host. The agent applies it and reports the version in force or the error. A host that
+  was offline catches up by fetching the latest version.
+- **Filtering never depends on it.** Detection and blocking stay on the host. If the central
+  control plane is down, agents keep filtering, and they start from the last good config on disk.
+- **Standalone use stays the default.** Without `--control-plane`, nothing changes.
+
+### What you can manage
+
+| Area | For one host or a group |
+|---|---|
+| Hosts | Online state, bladerunner and kernel version, interface, XDP mode, config version, last contact |
+| Groups | Hosts carry labels such as `role=dns` or `region=syd`; a group is a label match. Settings apply in the order all hosts, group, host; the most specific one wins |
+| Config | Edit, compare versions, roll out, roll back, switch dry-run on or off |
+| Lists | Add or remove allow, block and protect entries, with an optional expiry |
+| Feeds | Add, change, refresh or remove a feed. The central control plane downloads each list once and passes it on, so thousands of hosts do not all contact the publisher |
+| Install | The dashboard gives a one-time join token and an install command for SSH, cloud-init or a VM image. It cannot install on a host that has no agent yet |
+| Upgrade | The agent downloads a signed binary, checks it, restarts, and returns to the old one if the new one is unhealthy |
+| Attacks | Live view across hosts: traffic, drops, attack state, active rules and top sources |
+
+### Safety rules
+
+A mistake here could block real traffic on every host at once, so these are part of the first
+version, not later additions:
+
+- **Identity.** A join token works once and expires. The agent swaps it for its own client
+  certificate, which can be revoked. Both sides check certificates (mTLS).
+- **Signed content.** Agents verify the signature on configs and binaries before using them. The
+  signing key for binaries is kept off the central control plane, so breaking into it is not
+  enough to run new code on the hosts.
+- **No remote shell.** Agents accept only the fixed actions in the table above.
+- **The host has the last word.** The local YAML can lock settings. Local allowlist entries
+  cannot be removed centrally, and the agent always keeps the central control plane's own address
+  allowed.
+- **Gradual rollout.** A change goes to a few hosts first, then to the rest in batches. It stops
+  if hosts report errors, go silent, or drop far more traffic than before.
+- **Automatic undo.** If an agent cannot reach the central control plane after applying a change,
+  it goes back to the previous config.
+- **Roles and audit.** Viewer, operator and admin roles; every change is logged with who, what
+  and when.
+
+### First version
+
+- One central control plane server with an embedded SQLite database. Agents keep working while it
+  is down, so a standby server can come later.
+- JSON over HTTPS with long polling, which Go's standard library covers.
+- The dashboard is built into the binary, so there is nothing else to deploy.
+- Agents spread out reconnects at random, so a restart does not bring every host back at once.
+- Short-lived hosts such as microVMs are removed from the list after a set time offline.
+
+### Steps
+
+- [ ] 1. **Full reload.** Applying a config must also remove what is no longer in it. A reload
+  today only adds and updates, and changes to `redis:` need a restart. Everything below needs this.
+- [ ] 2. **Agent mode, read-only.** Joining, certificates, host list, status and metrics.
+- [ ] 3. **Config for hosts and groups.** Versions, signatures, gradual rollout, automatic undo,
+  roles and audit log.
+- [ ] 4. **Lists and feeds.** Central download and distribution.
+- [ ] 5. **Dashboard.** Until then, steps 2 to 4 are used through the API.
+- [ ] 6. **Install and upgrade.** Join command, signed binaries, rollback. Measure first how long a
+  host is unfiltered during the restart, and whether `--persist` closes that gap.
+- [ ] 7. **Scale test** with thousands of simulated agents, including all of them reconnecting after
+  an outage.
+
 ## 🛠️ Future work
 
 - [ ] **Address matching in rules.** Rules have no source or destination address today. Options: a prefix field per rule, or a lookup into the existing allow/block/protect sets. A prerequisite for importing rules from any outside source.
