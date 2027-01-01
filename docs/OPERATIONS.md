@@ -15,19 +15,29 @@ Every setting in the YAML file is explained in [CONFIGURATION.md](CONFIGURATION.
 ## 📊 Metrics
 
 `bladerunner_packets_total{reason}`, `bladerunner_bytes_total{reason}`, `bladerunner_attack`,
-`bladerunner_offered_pps`, `bladerunner_baseline_pps`, `bladerunner_fp_rules_active`,
+`bladerunner_attacks_total`, `bladerunner_offered_pps`, `bladerunner_baseline_pps`, `bladerunner_fp_rules_active`,
 `bladerunner_fp_rule_{matched,dropped}_packets_total{rule}`, `bladerunner_autoblocks_total`,
 `bladerunner_samples_total`, `bladerunner_samples_lost_total` (non-zero = raise ring size or
-`sample_rate`).
+`sample_rate`). [Redis](#️-shared-lists-from-redis-optional) and
+[public blocklists](#public-blocklists-optional) have their own metrics, listed there.
 
 🚨 Alert on: `bladerunner_attack == 1`, `bladerunner_samples_lost_total` rate, `bladerunner_dry_run == 1`
-in production.
+in production. With feeds, also alert on `bladerunner_redis_up == 0` and on a
+`bladerunner_list_last_success_timestamp_seconds` older than three days.
+
+## 💾 Memory
+
+The kernel maps take about 76 MB when empty (measured on kernel 7.4, x86-64), because most are
+allocated in full at start. That way, adding a block during an attack cannot fail for lack of
+memory. Blocked ranges add to this as they are loaded, and the daemon's own memory is extra. The
+sizes are fixed, so allow for this on small servers and in VMs.
 
 ## 🔌 Persist vs. fail-open
 
 * default: XDP detaches when `bladerunner run` exits → **traffic flows unfiltered**.
 * `--persist`: the program stays attached (link pinned) with the last config.
-  An attack flag left on keeps the tight limits; TTL rules age out. Remove with
+  An attack flag left on keeps the tight limits; TTL rules age out. Entries from Redis
+  and public blocklists stay but are no longer updated. Remove with
   `bladerunner detach`.
   Run it with the old binary before upgrading too: a newer CLI cannot always manage
   the maps of an older version.
@@ -57,7 +67,8 @@ sudo systemctl enable --now bladerunner
 Options: `--config` (default `/etc/bladerunner/bladerunner.yaml`), `--bin` (default
 `/usr/local/bin/bladerunner`), `--pin` (must equal `pin_dir` in the config; default
 `/sys/fs/bpf/bladerunner`), `--wait-iface` (how long to wait for the NIC at boot, default
-30s), `--unit-dir`, and `--force` to overwrite an existing unit. Paths must be absolute
+30s), `--state-dir` (last-good config and downloaded blocklists, default
+`/var/lib/bladerunner`), `--unit-dir`, and `--force` to overwrite an existing unit. Paths must be absolute
 and free of spaces and special characters, because they go straight into the unit.
 
 **What the unit does**
@@ -76,6 +87,8 @@ and free of spaces and special characters, because they go straight into the uni
   `config rejected: running with the LAST KNOWN-GOOD copy` as an error. It never overwrites the
   saved copy with a config it is only falling back to. If there is no usable copy, it refuses to
   start, as before. The copy lives in `/var/lib/bladerunner/last-good.yaml` (mode 0640).
+* **Keeps downloaded blocklists.** They are in `/var/lib/bladerunner/lists`, so they are in force
+  before the network is up.
 * **Recovers from a crash.** `Restart=on-failure` restarts it after 2s. A crash leaves pin files
   behind that would make the next start refuse ("another instance is active"), so
   `ExecStartPre` runs `bladerunner detach` first (its failure is ignored).
@@ -92,7 +105,7 @@ and free of spaces and special characters, because they go straight into the uni
 property, start with notify, XDP attached by the service, the last-good copy being saved,
 filtering, restart with a deliberately broken config, recovery after `kill -9`, and stop
 detaching XDP. A reboot with the unit enabled, to see it attach ahead of a real network
-target, is not tested yet.
+target, is not tested yet. Phase 7 runs public blocklists under the same service.
 
 ## 🖧 NIC notes
 
@@ -112,6 +125,9 @@ target, is not tested yet.
 | `... exists: another instance` | another instance is running, a previous `--persist` run, or leftovers from a crash or `kill -9`. If `pgrep bladerunner` shows nothing, run `bladerunner detach` |
 | nothing is ever dropped | dry-run is on (`bladerunner status`), or your address is missing from a non-empty `protected` list (the `unprotected` counter grows) |
 | a blocked source still gets through | it is also in `allowlist`, which always wins, or one of the two causes above |
+| a block comes back after `bladerunner unblock` | Redis or a public blocklist lists the range. Add it to `allowlist`, or remove it from the source |
+| a public blocklist has no effect | `bladerunner_list_up` is 0: search the log for `blocklist feed`. The daemon needs outbound HTTPS and DNS |
+| a site or service cannot be reached from this host | its replies may be on a public blocklist: check `bladerunner list block`, then add it to `allowlist` |
 | everything dropped after enforcing | allowlist missing; `bladerunner dryrun on` immediately |
 | attack never detected | `detect.min_pps` above your real peak; check `bladerunner_offered_pps` |
 
@@ -207,6 +223,9 @@ is authoritative: entries it no longer has are withdrawn.
 * Block ranges broader than /8 (IPv4) or /16 (IPv6), including `0.0.0.0/0`, are
   refused and counted in `bladerunner_redis_invalid_keys_total`.
 * Entries listed in the YAML are never removed, or shortened with a TTL, by the feed.
+* A range that a public blocklist also lists stays blocked when its Redis key is deleted.
+* `bladerunner unblock` or `unallow` on a range in Redis is undone within 5 minutes. Delete the
+  key instead.
 * `max_entries` caps each list (allow is also capped at 1000 by the kernel map).
 * The allowlist still beats the blocklist in the data plane, and dry-run still
   applies to Redis-fed blocks.
@@ -308,7 +327,8 @@ that actually reach userspace. Anything XDP drops never arrives, so those counts
 are the ground truth. The test checks that clean traffic is delivered, that a
 blocklisted source, amplification-port traffic and a TTL-blocked source are
 dropped, that the TTL block expires, that dry-run lets would-be drops through,
-and that a baseline followed by a flood is detected and mitigated.
+and that a baseline followed by a flood is detected and mitigated. Later phases cover the Redis
+feed, the systemd service and public blocklists.
 
 **Speed.** x86-64 uses KVM when the host is x86-64 and `/dev/kvm` is writable
 (boots in about 30 seconds). aarch64 and riscv64 are fully emulated and take
@@ -319,8 +339,9 @@ checks are exact.
 **Limits.** The host is a client in the sense of being a separate sender, but it
 injects frames directly rather than going through the host's own TCP/IP stack,
 so this does not test routing, ARP or TCP behaviour. The default XDP mode is
-`generic`; `--xdp-mode native` tries driver mode on the guest's virtio-net card
-and is not covered by CI.
+`generic`; `--xdp-mode native` uses driver mode on the guest's virtio-net card.
+The CI workflow has a native x86-64 job, but GitHub Actions is currently disabled for
+this repository.
 
 **Shared shell libraries** (`scripts/lib/`): `common.sh` (logging, dependency
 checks, exit cleanup, assertions), `vm.sh` (image download and verification,

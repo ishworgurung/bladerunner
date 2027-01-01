@@ -42,7 +42,7 @@ Checks run in this order. The first one that decides wins.
 | 3 | Source is trusted | `allowlist` | pass | `allow` |
 | 4 | IPv6 neighbour discovery | always on | pass | `exempt` |
 | 5 | Destination is not one you defend | `protected` | pass | `unprotected` |
-| 6 | Source is blocked | `blocklist`, `heavy_hitter`, `redis`, CLI | drop | `blocklist` |
+| 6 | Source is blocked | `blocklist`, `blocklist_feeds`, `heavy_hitter`, `redis`, CLI | drop | `blocklist` |
 | 7 | Impossible TCP flags or port 0 | `sanity` | drop | `invalid` |
 | 8 | IP fragment | `drop_fragments` | drop | `fragment` |
 | 9 | Reflection attack reply | `amp_ports` | drop | `amp_port` |
@@ -100,6 +100,8 @@ for IPv4 and 1,024 for IPv6.
 Entries in the file are permanent. For a temporary block on a running instance, use
 `bladerunner block 198.51.100.0/24 --ttl 1h`. Blocks made with the CLI are
 not saved to the file.
+
+To load whole lists of bad networks, see [Public blocklists](#public-blocklists).
 
 ## Fixed filters
 
@@ -286,8 +288,8 @@ blocklist_feeds:
 
 | Setting | Default | What it does |
 |---|---|---|
-| `name` | required | Used in logs, metrics and the cache file name. Lowercase letters, digits and `-`. Must be unique. |
-| `url` or `file` | exactly one | Where the list comes from: an `https://` address, or the absolute path of a local file. |
+| `name` | required | Used in logs, metrics and the cache file name. Up to 63 lowercase letters, digits and `-`, not starting with `-`. Must be unique, and not `redis`. |
+| `url` or `file` | exactly one | Where the list comes from: an `https://` address without a user name or password, or the absolute path of a local file. |
 | `format` | `text` | `text`: the first word on each line, with `#` and `;` starting a comment. `ndjson`: one JSON object per line with a `cidr` field, as Spamhaus DROP uses. |
 | `refresh` | `24h` | How often to download. Minimum `1h`. Not used for files, which load within a minute of a change. |
 | `max_entries` | `25000` | Refuse the whole list if it is larger, from 1 to 50000. |
@@ -311,7 +313,7 @@ settings stay.
 | `limits`, `rate_limit`, `sanity`, `drop_fragments`, `amp_ports`, `sample_rate` | Yes |
 | `detect` (except `interval`), `fingerprint`, `heavy_hitter` | Yes |
 | Adding to `protected`, `allowlist`, `blocklist` | Yes |
-| **Removing** from those lists | **No.** Use `bladerunner unprotect`, `unallow` or `unblock` |
+| **Removing** from those lists | **No.** Use `bladerunner unprotect`, `unallow` or `unblock`. A range that Redis or a blocklist feed also lists stays |
 | Emptying `protected` to `[]` | Yes, everything is then defended |
 | `interface`, `mode`, `persist`, `pin_dir`, `metrics`, `detect.interval`, all of `redis` and `blocklist_feeds` | **No.** Restart |
 
