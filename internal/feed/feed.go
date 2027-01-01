@@ -172,12 +172,12 @@ func (f *Feed) read(ctx context.Context, list string) (map[netip.Prefix]time.Dur
 
 	var keys []string
 	it := f.rdb.Scan(ctx, 0, pfx+"*", 1000).Iterator()
-	for it.Next(ctx) {
+	for key := range it.Vals(ctx) {
 		if len(keys) >= limit {
 			truncated++
 			continue
 		}
-		keys = append(keys, it.Val())
+		keys = append(keys, key)
 	}
 	if err := it.Err(); err != nil {
 		return nil, 0, 0, err
