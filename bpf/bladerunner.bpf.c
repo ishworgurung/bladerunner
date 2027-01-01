@@ -93,13 +93,61 @@ struct {
 // The six prefix sets. allow* = sources that are never filtered (checked first,
 // so it always beats block*). block* = sources that are always dropped.
 // protect* = destination prefixes to defend when BLADERUNNER_F_PROTECTED_ONLY is set.
-// Capacities: IPv4 blocklist 262,144 and IPv6 65,536 entries (see docs).
+// Capacities: IPv4 blocklist 262,144 and IPv6 65,536 ranges (see docs). Blocked
+// single IPv4 addresses and IPv6 /64s are NOT here: they live in the hash tables below.
 LPM4(allow4, 1024);
 LPM6(allow6, 1024);
 LPM4(block4, 262144);
 LPM6(block6, 65536);
 LPM4(protect4, 1024);
 LPM6(protect6, 1024);
+
+// block4_host / block6_64: blocked single IPv4 addresses (/32) and IPv6 /64s, which
+// include every automatic block. Preallocated, so adding a block during an attack
+// cannot fail for lack of memory. Keys are raw network-order bytes.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 262144);
+	__type(key, __u32);
+	__type(value, struct bladerunner_lpm_val);
+} block4_host SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 262144);
+	__type(key, __u64);
+	__type(value, struct bladerunner_lpm_val);
+} block6_64 SEC(".maps");
+
+// Bitmaps in front of the exact lookups. Userspace writes them through mmap, always
+// setting bits BEFORE adding the entry they announce.
+//   block4_bits:   one bit per IPv4 /24 that holds or is covered by any entry
+//   block6_range:  one bit per hashed /32, for ranges shorter than /64
+//   block6_bits64: one bit per hashed /64, for entries of /64 and longer
+#define BITMAP(name)                                                  \
+	struct {                                                      \
+		__uint(type, BPF_MAP_TYPE_ARRAY);                     \
+		__uint(max_entries, BLADERUNNER_BITMAP_WORDS);        \
+		__uint(map_flags, BPF_F_MMAPABLE);                    \
+		__type(key, __u32);                                   \
+		__type(value, __u64);                                 \
+	} name SEC(".maps")
+
+BITMAP(block4_bits);
+BITMAP(block6_range);
+BITMAP(block6_bits64);
+
+// block_meta: bookkeeping for the processes that change the blocklist.
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct bladerunner_block_meta);
+} block_meta SEC(".maps");
+
+// Multiplier of the IPv6 bitmap hash. Set to a random odd number at load time, so
+// nobody can work out in advance which networks share a bit.
+const volatile __u64 block_mul = 1;
 
 // amp_ports: UDP source port -> bladerunner_amp. A small HASH (<=256 entries) because the
 // key space is sparse (a handful of well-known reflector ports).
@@ -389,6 +437,45 @@ static __always_inline int dst_in(void *m4, void *m6, const struct pkt *p, __u64
 	return p->family == 4 ? dst_in_set4(m4, p, now) : in_set6(m6, p->daddr, now);
 }
 
+// Test one bit of a blocklist bitmap. If the word cannot be read, answer "maybe",
+// so that the exact lookup decides.
+static __always_inline int maybe_listed(void *bitmap, __u32 bit)
+{
+	__u32 k = bit >> 6;
+	__u64 *w = bpf_map_lookup_elem(bitmap, &k);
+
+	return !w || ((*w >> (bit & 63)) & 1);
+}
+
+// Is the IPv4 source blocked? Bitmap, then single addresses, then ranges. An expired
+// single-address entry falls through, so it cannot hide a range around it.
+static __always_inline int blocked4(const struct pkt *p, __u64 now)
+{
+	__u32 a = p->saddr[0];
+
+	if (!maybe_listed(&block4_bits, bpf_ntohl(a) >> 8))
+		return 0;
+	if (live(bpf_map_lookup_elem(&block4_host, &a), now))
+		return 1;
+	return in_set4(&block4, p, now);
+}
+
+// Is the IPv6 source blocked? Two hashed bitmaps, then /64s, then everything else.
+static __always_inline int blocked6(const struct pkt *p, __u64 now)
+{
+	__u64 net, hi, mul = block_mul;
+	int in64;
+
+	__builtin_memcpy(&net, p->saddr, 8);
+	hi = bpf_be64_to_cpu(net);
+	in64 = maybe_listed(&block6_bits64, (hi * mul) >> (64 - BLADERUNNER_BITMAP_BITS));
+	if (!in64 && !maybe_listed(&block6_range, ((hi >> 32) * mul) >> (64 - BLADERUNNER_BITMAP_BITS)))
+		return 0;
+	if (in64 && live(bpf_map_lookup_elem(&block6_64, &net), now))
+		return 1;
+	return in_set6(&block6, p->saddr, now);
+}
+
 // (See below.) take_token implements a classic token bucket in integer math:
 //  refill = elapsed_ns * pps / 1e9 tokens, capped at `burst`; one token per
 //  packet. Returns 1 if the packet may pass, 0 if the bucket is empty.
@@ -628,7 +715,7 @@ int bladerunner_xdp(struct xdp_md *ctx)
 		return finish(c, &p, BLADERUNNER_R_UNPROT, now, wire);
 
 	// Stage 5: static / auto blocklist (entries may carry an in-kernel TTL).
-	if (src_in(&block4, &block6, &p, now))
+	if (p.family == 4 ? blocked4(&p, now) : blocked6(&p, now))
 		return finish(c, &p, BLADERUNNER_R_BLOCKLIST, now, wire);
 
 	// Stage 6: protocol sanity. NULL scans, SYN+FIN, SYN+RST and port 0 have no

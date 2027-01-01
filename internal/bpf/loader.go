@@ -37,6 +37,12 @@ type Objects struct {
 	Block4     *ebpf.Map     `ebpf:"block4"`
 	Block6     *ebpf.Map     `ebpf:"block6"`
 	Protect4   *ebpf.Map     `ebpf:"protect4"`
+	Block4Host *ebpf.Map     `ebpf:"block4_host"`
+	Block664   *ebpf.Map     `ebpf:"block6_64"`
+	Block4Bits *ebpf.Map     `ebpf:"block4_bits"`
+	Block6Rng  *ebpf.Map     `ebpf:"block6_range"`
+	Block6B64  *ebpf.Map     `ebpf:"block6_bits64"`
+	BlockMeta  *ebpf.Map     `ebpf:"block_meta"`
 	Protect6   *ebpf.Map     `ebpf:"protect6"`
 	AmpPorts   *ebpf.Map     `ebpf:"amp_ports"`
 	FPRules    *ebpf.Map     `ebpf:"fp_rules"`
@@ -45,6 +51,8 @@ type Objects struct {
 	RL4        *ebpf.Map     `ebpf:"rl4"`
 	RL6        *ebpf.Map     `ebpf:"rl6"`
 	Samples    *ebpf.Map     `ebpf:"samples"`
+
+	bl blocklist // every blocklist change goes through this (see blocklist.go)
 }
 
 // Load loads the embedded object into the kernel. The verifier runs here, so any
@@ -59,6 +67,13 @@ func Load() (*Objects, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse object: %w", err)
 	}
+	mul, err := randomMultiplier()
+	if err != nil {
+		return nil, err
+	}
+	if err := spec.Variables["block_mul"].Set(mul); err != nil {
+		return nil, fmt.Errorf("set block_mul: %w", err)
+	}
 	var o Objects
 	// Create the maps, load and verify the program, and assign them to o by tag.
 	if err := spec.LoadAndAssign(&o, nil); err != nil {
@@ -69,6 +84,14 @@ func Load() (*Objects, error) {
 		}
 		return nil, fmt.Errorf("load: %w", err)
 	}
+	if err := o.BlockMeta.Put(uint32(0), blockMeta{Mul: mul}); err != nil {
+		o.Close()
+		return nil, fmt.Errorf("block_meta: %w", err)
+	}
+	if err := o.openBlocklist(""); err != nil {
+		o.Close()
+		return nil, err
+	}
 	return &o, nil
 }
 
@@ -78,6 +101,8 @@ func (o *Objects) maps() map[string]**ebpf.Map {
 	return map[string]**ebpf.Map{
 		"cfg": &o.Cfg, "stats": &o.Stats, "allow4": &o.Allow4, "allow6": &o.Allow6,
 		"block4": &o.Block4, "block6": &o.Block6, "protect4": &o.Protect4,
+		"block4_host": &o.Block4Host, "block6_64": &o.Block664, "block4_bits": &o.Block4Bits,
+		"block6_range": &o.Block6Rng, "block6_bits64": &o.Block6B64, "block_meta": &o.BlockMeta,
 		"protect6": &o.Protect6, "amp_ports": &o.AmpPorts, "fp_rules": &o.FPRules,
 		"fp_counters": &o.FPCounters, "fp_buckets": &o.FPBuckets,
 		"rl4": &o.RL4, "rl6": &o.RL6, "samples": &o.Samples,
@@ -87,6 +112,7 @@ func (o *Objects) maps() map[string]**ebpf.Map {
 // Close releases all kernel objects held by this process. Pinned objects and
 // attached pinned links survive: the kernel keeps them alive by reference count.
 func (o *Objects) Close() {
+	o.bl.close()
 	for _, m := range o.maps() {
 		if *m != nil {
 			(*m).Close()
@@ -109,7 +135,11 @@ func (o *Objects) Pin(dir string) error {
 			return fmt.Errorf("pin %s: %w", name, err)
 		}
 	}
-	return o.Prog.Pin(filepath.Join(dir, "bladerunner_xdp"))
+	if err := o.Prog.Pin(filepath.Join(dir, "bladerunner_xdp")); err != nil {
+		return err
+	}
+	// From here on other processes can change the blocklist: start taking the shared lock.
+	return o.bl.openLock(dir)
 }
 
 // Unpin removes the pins created by Pin, including the link pin. Dropping the
@@ -129,6 +159,10 @@ func OpenPinned(dir string) (*Objects, error) {
 			return nil, fmt.Errorf("open %s (is bladerunner running?): %w", name, err)
 		}
 		*m = pm
+	}
+	if err := o.openBlocklist(dir); err != nil {
+		o.Close()
+		return nil, err
 	}
 	return o, nil
 }
@@ -232,12 +266,19 @@ func (o *Objects) PutPrefix(set string, p netip.Prefix, ttl time.Duration) error
 		return fmt.Errorf("invalid prefix")
 	}
 	p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits())
-	return prefixMap(o, set, p.Addr().Is6()).Put(lpmKey(p), LPMVal{ExpiresNS: expiry(ttl)})
+	v := LPMVal{ExpiresNS: expiry(ttl)}
+	if set == "block" {
+		return o.putBlock(p.Masked(), v)
+	}
+	return prefixMap(o, set, p.Addr().Is6()).Put(lpmKey(p), v)
 }
 
 // DelPrefix removes a prefix; a missing entry is not an error (deletes are idempotent).
 func (o *Objects) DelPrefix(set string, p netip.Prefix) error {
 	p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits())
+	if set == "block" {
+		return o.delBlock(p.Masked())
+	}
 	err := prefixMap(o, set, p.Addr().Is6()).Delete(lpmKey(p))
 	if errors.Is(err, ebpf.ErrKeyNotExist) {
 		return nil
@@ -252,7 +293,8 @@ type PrefixEntry struct {
 	Expired bool
 }
 
-// ListPrefixes enumerates a set (both families) by iterating the trie.
+// ListPrefixes enumerates a set (both families) by iterating the tries, and for
+// "block" also the hash tables of single addresses and /64s.
 func (o *Objects) ListPrefixes(set string) ([]PrefixEntry, error) {
 	var out []PrefixEntry
 	now := NowNS()
@@ -277,6 +319,9 @@ func (o *Objects) ListPrefixes(set string) ([]PrefixEntry, error) {
 			return nil, err
 		}
 	}
+	if set == "block" {
+		return o.listBlockHashes(out, now)
+	}
 	return out, nil
 }
 
@@ -291,24 +336,6 @@ func mkEntry(p netip.Prefix, v LPMVal, now uint64) PrefixEntry {
 		}
 	}
 	return e
-}
-
-// SweepExpired deletes entries whose in-kernel TTL has passed. This is pure
-// housekeeping to free trie nodes: the data plane already ignores expired entries.
-func (o *Objects) SweepExpired(set string) (int, error) {
-	es, err := o.ListPrefixes(set)
-	if err != nil {
-		return 0, err
-	}
-	n := 0
-	for _, e := range es {
-		if e.Expired {
-			if err := o.DelPrefix(set, e.Prefix); err == nil {
-				n++
-			}
-		}
-	}
-	return n, nil
 }
 
 // SetAmpPorts replaces the amplification table: stale ports are deleted first,

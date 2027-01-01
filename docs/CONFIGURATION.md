@@ -42,7 +42,7 @@ Checks run in this order. The first one that decides wins.
 | 3 | Source is trusted | `allowlist` | pass | `allow` |
 | 4 | IPv6 neighbour discovery | always on | pass | `exempt` |
 | 5 | Destination is not one you defend | `protected` | pass | `unprotected` |
-| 6 | Source is blocked | `blocklist`, `heavy_hitter`, `redis`, CLI | drop | `blocklist` |
+| 6 | Source is blocked | `blocklist`, `blocklist_feeds`, `heavy_hitter`, `redis`, CLI | drop | `blocklist` |
 | 7 | Impossible TCP flags or port 0 | `sanity` | drop | `invalid` |
 | 8 | IP fragment | `drop_fragments` | drop | `fragment` |
 | 9 | Reflection attack reply | `amp_ports` | drop | `amp_port` |
@@ -100,6 +100,8 @@ for IPv4 and 1,024 for IPv6.
 Entries in the file are permanent. For a temporary block on a running instance, use
 `bladerunner block 198.51.100.0/24 --ttl 1h`. Blocks made with the CLI are
 not saved to the file.
+
+To load whole lists of bad networks, see [Public blocklists](#public-blocklists).
 
 ## Fixed filters
 
@@ -270,6 +272,36 @@ failure behaviour and security advice are in
 | `redis.timeout` | `2s` | Limit for each network operation. At least `50ms` and no longer than `poll_interval`. |
 | `redis.max_entries` | `50000` | The most ranges to read per list, from 1 to 262144. The allow list stops at 1,000 regardless. |
 
+## Public blocklists
+
+Optional. Loads lists of bad networks and keeps them up to date. How it works, what to
+watch and how to fix problems are in [OPERATIONS.md](OPERATIONS.md#public-blocklists-optional).
+
+```yaml
+blocklist_feeds:
+  - name: spamhaus-drop-v4
+    url: https://www.spamhaus.org/drop/drop_v4.json
+    format: ndjson
+  - name: our-own-list
+    file: /etc/bladerunner/block.txt
+```
+
+| Setting | Default | What it does |
+|---|---|---|
+| `name` | required | Used in logs, metrics and the cache file name. Up to 63 lowercase letters, digits and `-`, not starting with `-`. Must be unique, and not `redis`. |
+| `url` or `file` | exactly one | Where the list comes from: an `https://` address without a user name or password, or the absolute path of a local file. |
+| `format` | `text` | `text`: the first word on each line, with `#` and `;` starting a comment. `ndjson`: one JSON object per line with a `cidr` field, as Spamhaus DROP uses. |
+| `refresh` | `24h` | How often to download. Minimum `1h`. Not used for files, which load within a minute of a change. |
+| `max_entries` | `25000` | Refuse the whole list if it is larger, from 1 to 50000. |
+| `allow_reserved` | `false` | Accept private and reserved ranges such as `10.0.0.0/8`. **This can lock you out.** |
+
+All lists together may hold 50,000 IPv4 and 20,000 IPv6 ranges. A list that does not fit
+is left out whole, and lists earlier in the file go first.
+
+> [!WARNING]
+> Enabling a list lets its publisher block traffic to your host. Use only lists you trust,
+> read their terms, and fill in `allowlist` first.
+
 ## Changing settings while running
 
 Edit the file, then send SIGHUP (`systemctl reload bladerunner` or
@@ -281,9 +313,9 @@ settings stay.
 | `limits`, `rate_limit`, `sanity`, `drop_fragments`, `amp_ports`, `sample_rate` | Yes |
 | `detect` (except `interval`), `fingerprint`, `heavy_hitter` | Yes |
 | Adding to `protected`, `allowlist`, `blocklist` | Yes |
-| **Removing** from those lists | **No.** Use `bladerunner unprotect`, `unallow` or `unblock` |
+| **Removing** from those lists | **No.** Use `bladerunner unprotect`, `unallow` or `unblock`. A range that Redis or a blocklist feed also lists stays |
 | Emptying `protected` to `[]` | Yes, everything is then defended |
-| `interface`, `mode`, `persist`, `pin_dir`, `metrics`, `detect.interval`, all of `redis` | **No.** Restart |
+| `interface`, `mode`, `persist`, `pin_dir`, `metrics`, `detect.interval`, all of `redis` and `blocklist_feeds` | **No.** Restart |
 
 > [!WARNING]
 > * A reload sets dry-run to whatever the **file** says. This undoes

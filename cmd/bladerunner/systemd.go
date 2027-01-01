@@ -35,12 +35,12 @@ NotifyAccess=main
 # Clear pins left by a crash, so the restart is not refused as "another instance is active".
 ExecStartPre=-{{.Bin}} detach --pin {{.Pin}}
 # If the config is broken, start from the last copy that worked (see --last-good).
-ExecStart={{.Bin}} run -c {{.Config}} --last-good {{.StateDir}}/last-good.yaml --wait-iface {{.WaitIface}}
+ExecStart={{.Bin}} run -c {{.Config}} --last-good {{.StateDir}}/last-good.yaml --lists-dir {{.StateDir}}/lists --wait-iface {{.WaitIface}}
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=2
 TimeoutStartSec=90
-# Holds last-known-good config; created by systemd, root only.
+# Holds the last-known-good config and the downloaded blocklists; created by systemd, root only.
 StateDirectory=bladerunner
 StateDirectoryMode=0750
 # Older kernels count BPF memory against RLIMIT_MEMLOCK.
@@ -88,7 +88,7 @@ func cmdSystemd(args []string) error {
 	bin := fs.String("bin", "/usr/local/bin/bladerunner", "absolute path of the bladerunner binary on the target host")
 	cfg := fs.String("config", "/etc/bladerunner/bladerunner.yaml", "config file the service runs with")
 	pin := fs.String("pin", defaultPin, "bpffs pin directory (must match pin_dir in the config)")
-	state := fs.String("state-dir", "/var/lib/bladerunner", "directory for the last known-good config (matches StateDirectory=bladerunner)")
+	state := fs.String("state-dir", "/var/lib/bladerunner", "directory for the last known-good config and downloaded blocklists (matches StateDirectory=bladerunner)")
 	wait := fs.String("wait-iface", "30s", "how long the service waits for the interface to appear at boot")
 	install := fs.Bool("install", false, "write the unit to --unit-dir instead of printing it (needs root)")
 	unitDir := fs.String("unit-dir", "/etc/systemd/system", "where --install writes bladerunner.service")

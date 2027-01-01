@@ -175,3 +175,38 @@ func TestSaveLastGoodIsAtomicAndPrivate(t *testing.T) {
 		t.Errorf("no source file (defaults) must be a no-op: %v", err)
 	}
 }
+
+func TestBlocklistFeeds(t *testing.T) {
+	load := func(items string) (*Config, error) {
+		p := filepath.Join(t.TempDir(), "c.yaml")
+		if err := os.WriteFile(p, []byte("interface: eth0\nblocklist_feeds:\n"+items), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return Load(p)
+	}
+	c, err := load("- {name: drop, url: 'https://example.net/l'}\n- {name: own, file: /etc/l}\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f := c.BlocklistFeeds[0]; f.Format != "text" || f.Refresh != 24*time.Hour || f.MaxEntries != 25000 {
+		t.Errorf("defaults not filled in: %+v", f)
+	}
+	for name, item := range map[string]string{
+		"plain http":     "- {name: a, url: 'http://example.net/l'}\n",
+		"url and file":   "- {name: a, url: 'https://example.net/l', file: /l}\n",
+		"neither":        "- {name: a}\n",
+		"password":       "- {name: a, url: 'https://u:p@example.net/l'}\n",
+		"bad name":       "- {name: ../a, file: /l}\n",
+		"reserved name":  "- {name: redis, file: /l}\n",
+		"name twice":     "- {name: a, file: /l}\n- {name: a, file: /m}\n",
+		"relative file":  "- {name: a, file: l}\n",
+		"unknown format": "- {name: a, file: /l, format: xml}\n",
+		"fast refresh":   "- {name: a, url: 'https://example.net/l', refresh: 5m}\n",
+		"too many":       "- {name: a, file: /l, max_entries: 50001}\n",
+		"typo":           "- {name: a, file: /l, allow_reservd: true}\n",
+	} {
+		if _, err := load(item); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}

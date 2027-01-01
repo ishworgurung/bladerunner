@@ -29,7 +29,9 @@ import (
 	"github.com/ishworgurung/bladerunner/internal/config"
 	"github.com/ishworgurung/bladerunner/internal/engine"
 	"github.com/ishworgurung/bladerunner/internal/feed"
+	"github.com/ishworgurung/bladerunner/internal/lists"
 	"github.com/ishworgurung/bladerunner/internal/metrics"
+	"github.com/ishworgurung/bladerunner/internal/reconcile"
 )
 
 // version is stamped at build time via -ldflags "-X main.version=...".
@@ -44,7 +46,7 @@ const usage = `bladerunner - XDP DDoS mitigation
 usage: bladerunner <command> [flags]
 
   run [-c file] [--iface IF] [--mode native|generic] [--dry-run=BOOL] [--persist]
-      [--last-good FILE] [--wait-iface DUR]
+      [--last-good FILE] [--lists-dir DIR] [--wait-iface DUR]
                      load, attach and manage the data plane (needs root)
   systemd [--install] [--config FILE] [--bin PATH]
                      print (or install) a systemd unit that starts the filter before
@@ -139,6 +141,7 @@ func cmdRun(args []string) error {
 	// Command-line flags override the YAML file; the result is re-validated below.
 	persist := fs.Bool("persist", false, "keep XDP attached if the daemon exits")
 	lastGood := fs.String("last-good", "", "file holding the last known-good config: used if -c fails to load, and updated after a good start")
+	listsDir := fs.String("lists-dir", "/var/lib/bladerunner/lists", "where downloaded blocklist feeds are kept between runs")
 	waitIface := fs.Duration("wait-iface", 0, "wait up to this long for the interface to appear (early boot)")
 	fs.Parse(args)
 
@@ -201,6 +204,15 @@ func cmdRun(args []string) error {
 	if err := eng.Apply(); err != nil {
 		return err
 	}
+	// Every allow and block entry from a feed goes through one reconciler, so that sources
+	// cannot undo each other's entries. Files and cached lists load now, before attach;
+	// downloads start later, once the filter is running.
+	rec := reconcile.New(o, log, eng.StaticPrefixes)
+	lf, err := lists.New(cfg.BlocklistFeeds, *listsDir, rec, log)
+	if err != nil {
+		return err
+	}
+	lf.LoadLocal()
 	// Pin so the CLI can reach this instance. On failure, clean up partial pins.
 	if err := o.Pin(cfg.PinDir); err != nil {
 		bpf.Unpin(cfg.PinDir)
@@ -251,11 +263,16 @@ func cmdRun(args []string) error {
 	sdNotify("READY=1\nSTATUS=filtering on " + cfg.Interface)
 	defer sdNotify("STOPPING=1")
 
+	go rec.Run(ctx)
+	if len(cfg.BlocklistFeeds) > 0 {
+		go lf.Run(ctx)
+	}
+
 	// Optional Redis feed of shared allow/block lists. The connection is lazy, so an
 	// unreachable Redis never stops the daemon from starting (fail-open).
 	var rfeed *feed.Feed
 	if cfg.Redis.Enabled {
-		rfeed, err = feed.New(cfg.Redis, o, log, eng.StaticPrefixes)
+		rfeed, err = feed.NewShared(cfg.Redis, rec, log)
 		if err != nil {
 			return err
 		}
@@ -267,7 +284,7 @@ func cmdRun(args []string) error {
 	// Optional Prometheus endpoint, bound to localhost by default.
 	if cfg.Metrics != "" {
 		mux := http.NewServeMux()
-		mux.Handle("/metrics", metricsHandler(eng, rfeed))
+		mux.Handle("/metrics", metricsHandler(eng, rfeed, lf))
 		srv := &http.Server{Addr: cfg.Metrics, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 		go func() {
 			if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -288,8 +305,9 @@ func cmdRun(args []string) error {
 				log.Error("reload rejected", "err", err)
 				continue
 			}
-			// Interface, mode, persist, pin dir and the redis connection cannot change live.
+			// Interface, mode, persist, pin dir, the redis connection and the blocklist feeds cannot change live.
 			nc.Interface, nc.Mode, nc.Persist, nc.PinDir, nc.Redis = cfg.Interface, cfg.Mode, cfg.Persist, cfg.PinDir, cfg.Redis
+			nc.BlocklistFeeds = cfg.BlocklistFeeds
 			if err := eng.Reload(nc); err != nil {
 				log.Error("reload failed", "err", err)
 				continue
@@ -490,7 +508,13 @@ func cmdPrefix(cmd string, args []string) error {
 	defer o.Close()
 	set := strings.TrimPrefix(cmd, "un")
 	if strings.HasPrefix(cmd, "un") {
-		return o.DelPrefix(set, p)
+		if err := o.DelPrefix(set, p); err != nil {
+			return err
+		}
+		if set == "block" {
+			fmt.Fprintln(os.Stderr, "note: a range that a feed lists comes back within minutes; to except it for good, add it to the allowlist")
+		}
+		return nil
 	}
 	if *ttl > 0 && set != "block" {
 		return errors.New("--ttl applies to block only")
@@ -592,12 +616,13 @@ func cmdDetach(args []string) error {
 }
 
 // metricsHandler exposes the engine's collector over HTTP.
-func metricsHandler(e *engine.Engine, f *feed.Feed) http.Handler {
+func metricsHandler(e *engine.Engine, f *feed.Feed, l *lists.Manager) http.Handler {
 	return metricsHTTP(func() *metrics.Set {
 		m := e.Collect()
 		if f != nil {
 			f.Collect(m)
 		}
+		l.Collect(m)
 		return m
 	})
 }

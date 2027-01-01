@@ -2,8 +2,9 @@
 
 | | |
 |---|---|
-| **Status** | Accepted. Nothing here is implemented yet. |
+| **Status** | Implemented. |
 | **Date** | 2026-12-30 |
+| **Wording** | "Today" means the version before this design, with one prefix map per address family. |
 | **Origin** | "CIDR blocklist feeds" in [STATUS.md](../STATUS.md) |
 
 ## 1. Summary
@@ -64,16 +65,16 @@ Downloaded and checked on 2026-12-30:
 | Format | one JSON object per line | one JSON object per line | text, `#` comments |
 | Entries | 1,768 | 91 | 4,620 |
 | Broadest range | /12 | /29 | **/3** |
-| Private or reserved ranges | none | none | **8** |
+| Private or reserved ranges | none | none | **13** |
 | Integrity information | last line has a `records` count | same | entry count in a comment |
 
 **FireHOL level 1 contains private address space on purpose.** It includes
 `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `127.0.0.0/8`,
-`169.254.0.0/16`, `0.0.0.0/8` and `224.0.0.0/3`. FireHOL itself warns that such lists can
+`169.254.0.0/16`, `0.0.0.0/8`, `224.0.0.0/3` and five smaller reserved ranges. FireHOL itself warns that such lists can
 lock you out when applied on the LAN side.
 
 The existing "/8 or narrower" rule from the Redis feed is **not enough**. It refuses
-only `224.0.0.0/3`. The other seven would load and could cut a server off from its
+only `224.0.0.0/3`. The other twelve would load and could cut a server off from its
 private network, VPN, load balancer or cloud metadata service.
 
 Other facts that shape the design:
@@ -119,12 +120,25 @@ flowchart LR
 * A time limit and a size limit (16 MiB) on every download.
 * Send `If-Modified-Since` or `If-None-Match` when the server supplied the values.
 * Add random delay to each refresh, so many hosts do not all download at once.
+* If nothing could be reached, as at boot before the network is up, try again after 30 seconds,
+  then less and less often. The publisher saw nothing, so this does not count against its limit.
 * Record the last attempt on disk. **A daemon that keeps restarting must not download
   on every start**, since that could get the host blocked by the list provider.
 * Send a generic `User-Agent` with no host or user details.
-* Local files are checked for changes every minute.
+* Local files are checked for changes every 20 seconds.
 
 ### 5.2 Parsing
+
+Sources and formats are plug-ins, so that adding one is cheap:
+
+| To add | Write | Then |
+|---|---|---|
+| A format | a type with one method, `Decode`, or for line-based formats one function wrapped in `format.Lines` | `format.Register("name", ...)` |
+| A source | a type with `Fetch` and `Remote` | `source.Register("scheme", ...)` |
+
+Nothing else changes. The config accepts the new `format:` name or `url:` scheme, and the
+scheduling, disk cache, safety checks, metrics and reconciler are shared by all of them. The test
+`TestNewSourceAndFormatPlugIn` adds one source and two formats this way.
 
 Two formats, chosen in the config rather than guessed:
 
@@ -142,14 +156,14 @@ The Redis feed's `parse()` should be moved to a shared function, not copied.
 |---|---|
 | it is broader than /8 (IPv4) or /16 (IPv6) | Same limit as the Redis feed |
 | it overlaps private, loopback, link-local, multicast or other reserved space | See section 3 |
-| it contains an address assigned to this host | A strong sign the list is wrong for this machine |
+| it contains an address assigned to this host | A strong sign the list is wrong for this machine. Checked again whenever the addresses change, because at boot there are none yet |
 
 Refused entries are counted, and the rest of the list is still used. The check for
 reserved space can be turned off per list with `allow_reserved: true`, for someone who
 really does want to block bogons on an internet-only interface. The other two cannot.
 
-Applied to the lists above, these rules refuse nothing from DROP and exactly eight
-entries from FireHOL level 1.
+Applied to the lists above, these rules refuse nothing from DROP and 13 entries from FireHOL
+level 1 (checked with the real parser on 2027-01-01).
 
 ### 5.4 Checking the whole list
 
@@ -327,7 +341,8 @@ through. So:
 * Set the bits before adding an entry. Clear a bit only when neither the hash table nor the prefix map
   has anything left in that /24, including a wider range that covers it.
 * The daemon and the CLI both change the blocklist. Every change goes through one shared function that
-  holds a file lock from the first bit update to the last map update.
+  holds a file lock from the first bit update to the last map update. The lock is on the pin directory,
+  because the systemd sandbox leaves the daemon few other places it can share with the CLI.
 * If a process dies half-way, the order above can leave only a leftover bit. The daemon's regular sweep
   of expired entries clears leftover bits, under the same lock.
 * `bladerunner list block` and the sweep must read both the hash table and the prefix map.
@@ -357,8 +372,8 @@ send a clean packet to the exact lookup. It can never block one.
   which is 65,536 bits. Anything wider, which only the YAML or the CLI can add, sets the whole range bitmap.
 * Because entries can share a bit, removing one entry never clears its bit directly. The regular sweep
   recomputes both bitmaps from the hash table and the prefix map, under the lock.
-* The hash uses a random seed chosen at load and kept in a pinned map for the CLI, so an attacker cannot
-  work out which addresses share a bit.
+* The hash multiplies by a random odd number, chosen at load and kept in a pinned map for the CLI. An
+  attacker cannot work out in advance which addresses share a bit.
 
 Measured on 2027-01-01 in a virtual machine (one vCPU, Core i9-12900K, kernel 7.4-rc7), median time per
 lookup. This is a much faster machine than the one in sections 5.7 and 5.8, so compare columns, not tables.
@@ -374,9 +389,25 @@ Ranges were random, /29 to /48:
 | Listed by a range | 5,000 | 262,144 | 175 ns | 127 ns | 188 ns | 89 ns |
 
 All four gave the same number of matches in every test. At most 1.7% of clean addresses needed the exact
-lookup. The test used random keys, timed the lookup alone, and left out the hash seed, which adds one
-instruction per bitmap. With 5,000 ranges and only 1,000 /64s, traffic near or inside a listed range was
-about 5 ns slower than today (84 ns against 79 ns).
+lookup. The test used random keys, timed the lookup alone, and used a fixed hash multiplier, which costs
+the same as a random one. With 5,000 ranges and only 1,000 /64s, traffic near or inside a listed range was about 5 ns slower than today (84 ns against 79 ns).
+
+### 5.10 Result on the real program
+
+Measured on 2027-01-01 with `BenchmarkBlocklist`, in the same virtual machine as section 5.9. It times the
+**whole XDP program** on packets from 32,768 different sources, with 1,768 ranges plus 200,000 IPv4
+addresses or 60,000 IPv6 /64s loaded. Median of three runs:
+
+| Traffic | Before | After |
+|---|---|---|
+| IPv4, not listed | 289 ns | 130 ns |
+| IPv4, listed | 334 ns | 213 ns |
+| IPv6, not listed | 226 ns | 126 ns |
+| IPv6, listed | 231 ns | 162 ns |
+
+Every time includes the cost of starting each test run, so the real ratio is better than it looks. With
+every hash table full and 50,000 ranges, a sweep holds the lock for about 0.8 seconds. New blocks wait
+for that long, but packets do not.
 
 ## 6. Configuration
 
@@ -452,7 +483,7 @@ older than three days.
 |---|---|---|
 | 1 | Hash tables and ranges, for IPv4 and IPv6 | Verdicts match today's maps on random data. An expired /32 or IPv6 /64 no longer hides a listed range. Verifier tests pass |
 | 2 | Bitmaps in front, for IPv4 and IPv6, with the shared locked update function | Verdicts still match, including while the daemon and the CLI change the list at the same time. A process killed mid-update never leaves a missing bit. The benchmark is repeated on the real program |
-| 3 | Shared parser and entry checks | Unit and fuzz tests pass. Samples written in each list's format, with the eight reserved ranges, give the expected result |
+| 3 | Shared parser and entry checks | Unit and fuzz tests pass. Samples written in each list's format, with the thirteen reserved ranges, give the expected result |
 | 4 | Reconciler, with the Redis feed moved onto it | All existing Redis tests pass unchanged. New tests cover two sources sharing a range, and the log message when the last source drops one |
 | 5 | Local file source | A changed file is applied within a minute. A broken file keeps the old entries |
 | 6 | HTTPS source and disk cache | Tests against a local HTTPS server cover cut-off, oversized, slow, error-page, unchanged and redirected responses, and repeated restarts |

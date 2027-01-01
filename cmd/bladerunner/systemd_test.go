@@ -29,6 +29,7 @@ func TestUnitHasTheImportantDirectives(t *testing.T) {
 		"Wants=network-pre.target",  // and pulls that target in
 		"Type=notify",               // "started" means "XDP attached"
 		"--last-good /var/lib/bladerunner/last-good.yaml",
+		"--lists-dir /var/lib/bladerunner/lists",
 		"ConditionPathExists=/etc/bladerunner/bladerunner.yaml",
 		"StateDirectory=bladerunner",
 		"WantedBy=multi-user.target",

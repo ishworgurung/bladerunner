@@ -166,7 +166,7 @@ Three consequences of this split shape everything else:
 * **Native versus generic mode.** In *native* mode the program runs inside the
   NIC driver, which is fastest but needs driver support. In *generic* mode it
   runs a little later and works on any interface, including loopback, but is
-  slower. Attaching is done in [`Attach`](../internal/bpf/loader.go#L155).
+  slower. Attaching is done in [`Attach`](../internal/bpf/loader.go#L189).
 * **Go with the cilium/ebpf library** loads the compiled program, creates the
   maps and reads and writes them. The compiled kernel object is embedded in
   the Go binary ([loader.go:20](../internal/bpf/loader.go#L20)), so shipping
@@ -216,13 +216,13 @@ four visible ways.
 
 1. **Bounds checks everywhere.** Every read from packet memory is preceded by
    a comparison against the packet's end pointer, for example
-   [bladerunner.bpf.c:236](../bpf/bladerunner.bpf.c#L236). That comparison is
+   [bladerunner.bpf.c:284](../bpf/bladerunner.bpf.c#L284). That comparison is
    what lets the verifier prove the read is safe.
 2. **Loops have constant bounds.** The only real loop is the fingerprint-rule
    scan, capped by `BLADERUNNER_MAX_FP_RULES` (32)
    ([bladerunner_common.h:28](../bpf/bladerunner_common.h#L28)).
 3. **Indexes are masked.** For example `idx &= 0xFF` in
-   [`stat_inc`](../bpf/bladerunner.bpf.c#L336), so the verifier can bound the
+   [`stat_inc`](../bpf/bladerunner.bpf.c#L384), so the verifier can bound the
    array index.
 4. **No vendored kernel headers.** The program uses only stable public kernel
    headers, because it only reads standard packet formats and has nothing
@@ -236,7 +236,7 @@ too large". The cause was the rule-matching code being inlined into the
 32-iteration loop: each early `return 0` in it created a new path for the
 verifier to explore, and the paths multiplied across iterations.
 
-The fix is [`fp_match`](../bpf/bladerunner.bpf.c#L449), deliberately written as
+The fix is [`fp_match`](../bpf/bladerunner.bpf.c#L536), deliberately written as
 a separate, non-inlined function. The verifier checks such a function once on
 its own and, at each call, treats the result as an unknown yes or no. The
 regression test [`TestVerifierComplexity`](../internal/bpf/complexity_test.go)
@@ -246,7 +246,7 @@ that prune differently still have headroom.
 
 ## 5. 📬 The data plane: what happens to one packet
 
-The entry point is [`bladerunner_xdp`](../bpf/bladerunner.bpf.c#L593). It runs once per
+The entry point is [`bladerunner_xdp`](../bpf/bladerunner.bpf.c#L680). It runs once per
 received frame and walks through ten stages. **The first stage that has an
 opinion decides the packet's fate and the rest are skipped.** Every packet is
 counted under exactly one reason, which matters later because the detector
@@ -293,8 +293,8 @@ expensive, stateful ones (stages 9 and 10).
 
 ### Stage 1: parsing
 
-[`parse`](../bpf/bladerunner.bpf.c#L227) turns raw bytes into a small struct
-called `pkt` ([bladerunner.bpf.c:172](../bpf/bladerunner.bpf.c#L172)) holding
+[`parse`](../bpf/bladerunner.bpf.c#L275) turns raw bytes into a small struct
+called `pkt` ([bladerunner.bpf.c:220](../bpf/bladerunner.bpf.c#L220)) holding
 addresses, ports, length, **TTL** (Time To Live, the hop counter on an IP
 packet), protocol and TCP flags. Everything the later stages need is extracted
 once, so only this function touches packet memory and only here does the
@@ -310,11 +310,11 @@ explicitly:
   first one carries the transport header. If the parser tried to read ports
   from a later fragment it would be reading payload bytes as if they were a
   header. So later fragments stop after the IP header, with ports set to zero
-  ([bladerunner.bpf.c:288](../bpf/bladerunner.bpf.c#L288)).
+  ([bladerunner.bpf.c:336](../bpf/bladerunner.bpf.c#L336)).
 * **IPv4 header length.** The **IHL** (Internet Header Length) field says how
   long the header is. Impossible values, or a header that runs past the end
   of the packet, mark the packet malformed
-  ([bladerunner.bpf.c:269](../bpf/bladerunner.bpf.c#L269)).
+  ([bladerunner.bpf.c:317](../bpf/bladerunner.bpf.c#L317)).
 
 ### Stages 2 to 8: exact-match checks
 
@@ -323,9 +323,17 @@ the kernel's structure for "is this address inside any stored network?". A
 lookup with a full-length key returns the most specific stored prefix that
 covers it, so `192.0.2.0/24` and a single `192.0.2.7/32` can coexist. Each
 entry can carry an **expiry time inside the kernel**, checked on every lookup
-by [`live`](../bpf/bladerunner.bpf.c#L350). A temporary block therefore stops
+by [`live`](../bpf/bladerunner.bpf.c#L398). A temporary block therefore stops
 working the instant it expires, even if the daemon is dead and never cleans
 up. That is a deliberate fail-safe.
+
+The blocklist has two faster layers in front of its tries. **Bitmaps** let most packets
+from unlisted networks skip the lookup, and **hash tables** hold blocked single IPv4
+addresses and IPv6 /64s. An expired entry in a hash table never hides a wider blocked
+range. An expired *range* still does, until the daemon's sweep removes it, up to 30
+seconds later. The daemon and the CLI change the blocklist under a shared lock
+([blocklist.go](../internal/bpf/blocklist.go)). The reasons and measurements are in
+[design/cidr-feeds.md](design/cidr-feeds.md#58-the-ipv4-blocklist-lookup).
 
 Stage 6 drops combinations of TCP flags that no real implementation sends but
 crafted floods often do. Stage 8 targets **reflection and amplification**
@@ -338,7 +346,7 @@ so a legitimate small answer is not collateral damage.
 
 ### Stage 9: fingerprint rules
 
-A fingerprint rule ([`struct bladerunner_fp_rule`](../bpf/bladerunner_common.h#L164)) is a
+A fingerprint rule ([`struct bladerunner_fp_rule`](../bpf/bladerunner_common.h#L182)) is a
 conjunction of range checks: protocol, address family, source-port range,
 destination-port range, length range, TTL range and a TCP flags mask. A rule
 either drops everything it matches, or applies one *shared* token bucket to
@@ -346,7 +354,7 @@ all matching packets so the class is throttled as a whole. These rules are not
 written by hand in normal operation; the control plane generates them while an
 attack is happening ([section 7](#7--the-control-plane-learning-and-reacting)).
 
-Rule matching is done by [`fp_match`](../bpf/bladerunner.bpf.c#L449). Wildcards
+Rule matching is done by [`fp_match`](../bpf/bladerunner.bpf.c#L536). Wildcards
 need no special code: a wildcard is simply the widest range, 0 to 65535 for a
 port. A later fragment has port zero, which only a full-range wildcard
 matches.
@@ -374,12 +382,12 @@ flowchart TB
     spend -- "no" --> over([Over budget: drop])
 ```
 
-The implementation is [`take_token`](../bpf/bladerunner.bpf.c#L396) and
-[`source_ok`](../bpf/bladerunner.bpf.c#L498). Several details are worth
+The implementation is [`take_token`](../bpf/bladerunner.bpf.c#L483) and
+[`source_ok`](../bpf/bladerunner.bpf.c#L585). Several details are worth
 knowing.
 
 * **Classes.** A source has a separate bucket for each class (SYN, UDP, DNS,
-  ICMP, other), chosen by [`rate_class`](../bpf/bladerunner.bpf.c#L478). A
+  ICMP, other), chosen by [`rate_class`](../bpf/bladerunner.bpf.c#L565). A
   host flooding UDP therefore cannot use up its own budget for ordinary TCP.
   A **SYN** is the first packet of a TCP connection, and SYN floods are a
   classic attack, so SYNs get the tightest budget.
@@ -388,7 +396,7 @@ knowing.
   instantly uses the tighter set. No per-source state needs rewriting.
 * **IPv6 per /64.** An IPv6 customer normally owns a whole `/64` network, so
   limiting individual addresses would be pointless. Buckets are keyed on the
-  first 64 bits ([bladerunner.bpf.c:524](../bpf/bladerunner.bpf.c#L524)).
+  first 64 bits ([bladerunner.bpf.c:611](../bpf/bladerunner.bpf.c#L611)).
 * **Bounded memory.** The bucket tables are **LRU** (Least Recently Used)
   hash maps. When full, the oldest entry is evicted to make room. A flood of
   spoofed source addresses therefore cannot exhaust the table or stop new
@@ -402,7 +410,7 @@ knowing.
 
 ### Counting, sampling and dry-run
 
-Every path ends in [`finish`](../bpf/bladerunner.bpf.c#L577), the single exit
+Every path ends in [`finish`](../bpf/bladerunner.bpf.c#L664), the single exit
 point. It does three things in order: increments the counter for the reason,
 maybe copies a sample for userspace, and then turns the reason into `PASS` or
 `DROP`. Reasons from `blocklist` onward are the dropping ones
@@ -416,10 +424,10 @@ identical, so you can run for days, read the counters and see exactly what
 hot path adds to its own CPU's copy with no atomic operations and no cache
 contention. The daemon sums the copies when it reads.
 
-**Sampling** ([`emit_sample`](../bpf/bladerunner.bpf.c#L542)) copies roughly
+**Sampling** ([`emit_sample`](../bpf/bladerunner.bpf.c#L629)) copies roughly
 one packet in `sample_rate` into a **ring buffer**, a lock-free queue shared
 with userspace. Only header facts are copied
-([`struct bladerunner_sample`](../bpf/bladerunner_common.h#L224)), never payload. Three choices
+([`struct bladerunner_sample`](../bpf/bladerunner_common.h#L242)), never payload. Three choices
 matter here:
 
 * Dropped packets are sampled too, with the verdict recorded. Otherwise once a
@@ -436,7 +444,10 @@ matter here:
 |---|---|---|
 | `cfg` | array, 1 entry | Flags, sample rate, rule count, attack flag, normal and attack limits |
 | `stats` | per-CPU array | Packet and byte counters per verdict reason, plus sampling counters |
-| `allow4/6`, `block4/6`, `protect4/6` | LPM tries | Source allowlist, source blocklist, defended destinations |
+| `allow4/6`, `block4/6`, `protect4/6` | LPM tries | Source allowlist, blocked source ranges, defended destinations |
+| `block4_host`, `block6_64` | hash, 262,144 entries each | Blocked single IPv4 addresses and IPv6 /64s, including automatic blocks |
+| `block4_bits`, `block6_range`, `block6_bits64` | bitmaps, 2 MiB each | Let packets from unlisted networks skip the blocklist lookup ([details](design/cidr-feeds.md#58-the-ipv4-blocklist-lookup)) |
+| `block_meta` | array, 1 entry | Blocklist state shared by the daemon and the CLI |
 | `amp_ports` | hash, 256 entries | UDP source port to minimum drop length |
 | `fp_rules` | array, 32 entries | Fingerprint rules, scanned in order |
 | `fp_counters` | per-CPU array | Matched and dropped counts for each rule |
@@ -444,7 +455,7 @@ matter here:
 | `rl4`, `rl6` | LRU hash | Per-source, per-class token buckets |
 | `samples` | ring buffer, 4 MiB | Sampled packet facts for the daemon |
 
-They are declared at [bladerunner.bpf.c:55-163](../bpf/bladerunner.bpf.c#L55)
+They are declared at [bladerunner.bpf.c:55](../bpf/bladerunner.bpf.c#L55)
 and mirrored in the Go `Objects` struct
 ([loader.go:27](../internal/bpf/loader.go#L27)), where the `ebpf:"..."` tags
 tie each field to the map of the same name.
@@ -458,10 +469,10 @@ can be unit-tested with made-up numbers on any machine.
 
 Two goroutines (lightweight Go threads) do the work, guarded by one lock:
 
-* the **sampler** ([engine.go:154](../internal/engine/engine.go#L154)) reads
+* the **sampler** ([engine.go:157](../internal/engine/engine.go#L157)) reads
   sampled packets from the ring buffer as fast as they arrive and adds them to
   the analyses;
-* the **tick loop** ([engine.go:176](../internal/engine/engine.go#L176)) runs
+* the **tick loop** ([engine.go:179](../internal/engine/engine.go#L179)) runs
   once per `detect.interval` (default one second) and does everything else.
 
 ```mermaid
@@ -495,7 +506,7 @@ sequenceDiagram
 
 The tick adds up the change in *every* reason counter since the last tick and
 divides by the elapsed time
-([engine.go:188](../internal/engine/engine.go#L188)). This is the **offered
+([engine.go:191](../internal/engine/engine.go#L191)). This is the **offered
 load**: everything that arrived, including what was dropped. If the detector
 looked only at passed traffic, then as soon as mitigation worked the load would
 appear to fall, the detector would declare the attack over, limits would
@@ -533,7 +544,7 @@ The rules, from [`Update`](../internal/detect/detector.go#L45):
   threshold.
 
 When the state changes, the tick rewrites `cfg.attack`
-([engine.go:198](../internal/engine/engine.go#L198)), and the data plane
+([engine.go:201](../internal/engine/engine.go#L201)), and the data plane
 switches limit sets for every source in one step.
 
 ### 7.3 Fingerprinting: describing what the attack looks like
@@ -598,19 +609,19 @@ detector freezes its baseline.
 
 ### 7.4 From candidate to kernel rule
 
-[`mergeRules`](../internal/engine/engine.go#L228) folds each window's candidates
+[`mergeRules`](../internal/engine/engine.go#L231) folds each window's candidates
 into the set of active rules. A new rule is added. An existing rule has its
 lifetime pushed out, so an attack that is still running keeps its rule. A rule
 whose traffic has stopped is allowed to age out.
 
-[`installRules`](../internal/engine/engine.go#L266) sorts the active set by
+[`installRules`](../internal/engine/engine.go#L269) sorts the active set by
 rate, highest first, truncates to 32, converts each tuple to a kernel rule with
 [`Tuple.Rule`](../internal/detect/fingerprint.go#L188), and writes the table.
 Every rule carries an absolute expiry (`rule_ttl`, default two minutes) that
 the data plane checks itself. If the daemon dies mid-attack, its rules age out
 by themselves instead of lingering forever.
 
-The write order is important. [`SetFPRules`](../internal/bpf/loader.go#L342)
+The write order is important. [`SetFPRules`](../internal/bpf/loader.go#L369)
 writes all 32 slots first, with unused ones zeroed, and only then publishes the
 new count `fp_n` in the config. The data plane therefore never scans a
 half-written table. Updates are still not atomic as a set: for a moment a
@@ -627,7 +638,7 @@ source for a one-off burst.
 
 The unit of blame is a `/32` for IPv4 and a `/64` for IPv6
 ([`SourcePrefix`](../internal/detect/fingerprint.go#L232)), for the same reason
-as in rate limiting. [`blockHeavy`](../internal/engine/engine.go#L296) then
+as in rate limiting. [`blockHeavy`](../internal/engine/engine.go#L299) then
 puts the prefix in the blocklist with a TTL (`block_ttl`, default ten minutes).
 At most `max_per_tick` sources are blocked per tick, which limits the damage if
 spoofed sources or a bad threshold make many sources look heavy at once. The
@@ -637,7 +648,7 @@ trusted address.
 ## 8. 🚀 Lifecycle: start-up, running and shutdown
 
 Order matters when you are inserting a filter into a live network path. The
-daemon's `run` command ([main.go:125](../cmd/bladerunner/main.go#L125)) follows a strict
+daemon's `run` command ([main.go:127](../cmd/bladerunner/main.go#L127)) follows a strict
 sequence.
 
 ```mermaid
@@ -657,7 +668,7 @@ flowchart TB
 ```
 
 The important property is that the program is attached **last**
-([main.go:200](../cmd/bladerunner/main.go#L200)). From that instruction on packets are
+([main.go:203](../cmd/bladerunner/main.go#L203)). From that instruction on packets are
 being filtered, so everything they might consult must already be in place.
 
 * **Pinning** means giving each map a name in a special filesystem (`bpffs`)
@@ -723,14 +734,15 @@ failure and stopped tests from masking load failures by silently skipping.
   inside an otherwise ordinary packet, so it complements, rather than
   replaces, an intrusion-detection system.
 * **Fixed capacities.** 32 fingerprint rules, 256 amplification ports, and
-  262,144 / 65,536 blocklist prefixes (IPv4 / IPv6). Rate-limit state is
+  262,144 / 65,536 blocklist ranges (IPv4 / IPv6), plus 262,144 single IPv4
+  addresses and 262,144 IPv6 /64s. Rate-limit state is
   bounded by LRU eviction, so under extreme source churn the oldest sources
   forget their history.
 * **Approximate limiting.** Token buckets are updated without locks across
   CPUs and so are slightly loose.
 * **IPv6 extension headers.** Only the Fragment header is understood; other
   extension headers appear as an opaque next-header value
-  ([bladerunner.bpf.c:307](../bpf/bladerunner.bpf.c#L307)).
+  ([bladerunner.bpf.c:355](../bpf/bladerunner.bpf.c#L355)).
 * **Learning needs normal traffic first.** Baselines are built from traffic
   seen while not under attack, which is why the recommended rollout runs in
   dry-run mode for several days before enforcing.
@@ -802,7 +814,7 @@ detector-generated rule would start in shadow for one or two windows, and be
 promoted to enforcing only if the traffic it matches still looks like an
 attack (for example, offered load stays high and the matched class is still
 absent from the baseline). This needs a flag in
-[`struct bladerunner_fp_rule`](../bpf/bladerunner_common.h#L164) and one extra branch in the
+[`struct bladerunner_fp_rule`](../bpf/bladerunner_common.h#L182) and one extra branch in the
 stage-9 loop, so the verifier budget needs re-checking.
 
 ### 12.2 Humans decide, machines propose
@@ -902,13 +914,13 @@ own without that platform.
 
 | To understand... | Read |
 |---|---|
-| The per-packet decision order | [bladerunner.bpf.c:593](../bpf/bladerunner.bpf.c#L593) `bladerunner_xdp` |
-| Packet parsing | [bladerunner.bpf.c:227](../bpf/bladerunner.bpf.c#L227) `parse` |
-| Token bucket maths | [bladerunner.bpf.c:396](../bpf/bladerunner.bpf.c#L396) `take_token` |
-| Rule matching and the verifier trick | [bladerunner.bpf.c:449](../bpf/bladerunner.bpf.c#L449) `fp_match` |
+| The per-packet decision order | [bladerunner.bpf.c:680](../bpf/bladerunner.bpf.c#L680) `bladerunner_xdp` |
+| Packet parsing | [bladerunner.bpf.c:275](../bpf/bladerunner.bpf.c#L275) `parse` |
+| Token bucket maths | [bladerunner.bpf.c:483](../bpf/bladerunner.bpf.c#L483) `take_token` |
+| Rule matching and the verifier trick | [bladerunner.bpf.c:536](../bpf/bladerunner.bpf.c#L536) `fp_match` |
 | Shared structures and reason codes | [bladerunner_common.h](../bpf/bladerunner_common.h) |
 | Loading, pinning, attaching, map access | [loader.go](../internal/bpf/loader.go) |
-| The once-per-second control loop | [engine.go:176](../internal/engine/engine.go#L176) `tick` |
+| The once-per-second control loop | [engine.go:179](../internal/engine/engine.go#L179) `tick` |
 | Attack-state machine | [detector.go:45](../internal/detect/detector.go#L45) `Update` |
 | Fingerprints and heavy hitters | [fingerprint.go](../internal/detect/fingerprint.go) |
-| Start-up order and CLI | [main.go:125](../cmd/bladerunner/main.go#L125) `cmdRun` |
+| Start-up order and CLI | [main.go:127](../cmd/bladerunner/main.go#L127) `cmdRun` |

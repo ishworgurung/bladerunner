@@ -27,7 +27,8 @@ it: [docs/DESIGN.md](docs/DESIGN.md#11-why-bladerunner-is-needed).
 
 | Layer | What it does |
 |-------|--------------|
-| Static lists | Allowlist (always wins), blocklist (LPM trie, IPv4 + IPv6), TTL entries expire **in-kernel** |
+| Static lists | Allowlist (always wins), blocklist (bitmaps, hash tables and LPM tries, IPv4 + IPv6), TTL entries expire **in-kernel** |
+| Public blocklists | Optional. Spamhaus DROP, FireHOL-style or your own lists from HTTPS or a file, checked before use and kept for the next boot |
 | Hygiene | Amplification source-port table with min-length, fragment drop, invalid TCP flags, port 0 |
 | Rate limiting | Per-source token buckets for SYN / UDP / DNS / ICMP (IPv6 per /64), two limit sets |
 | Adaptive | EWMA baseline of offered load; on attack, tighter limits are switched on atomically |
@@ -101,6 +102,10 @@ internal/bpf/      loader, typed map access, kernel tests
 internal/detect/   attack detector, fingerprinting, heavy hitters (pure Go)
 internal/engine/   control loop
 internal/config/   YAML config
+internal/feed/     shared lists from Redis
+internal/lists/    public blocklists; add a source in source/, a format in format/
+internal/reconcile/ one owner for every entry that comes from a feed
+internal/cidr/     address parsing and safety rules for outside lists
 internal/metrics/  Prometheus text exposition
 scripts/e2e_lo.sh  loopback end-to-end test
 docs/              CONFIGURATION.md (every setting), ARCHITECTURE.md, DESIGN.md, OPERATIONS.md, BENCHMARKS.md (native vs generic), STATUS.md (tested / TODO)
