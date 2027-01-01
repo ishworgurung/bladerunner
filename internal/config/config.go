@@ -7,11 +7,14 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"regexp"
 	"time"
 
 	"gopkg.in/yaml.v3"
 
 	"github.com/ishworgurung/bladerunner/internal/bpf"
+	"github.com/ishworgurung/bladerunner/internal/lists/format"
+	"github.com/ishworgurung/bladerunner/internal/lists/source"
 )
 
 // Limit is a user-facing token-bucket budget (packets/second and burst depth).
@@ -60,6 +63,39 @@ type Redis struct {
 	MaxEntries int `yaml:"max_entries"`
 }
 
+// BlocklistFeed is one public or private list of ranges to block. Package source has the
+// places it can come from and package format the ways it can be written. See docs/design/cidr-feeds.md.
+type BlocklistFeed struct {
+	// Name identifies the list in logs, metrics and the cache file name.
+	Name string `yaml:"name"`
+	// Exactly one of URL and File is set.
+	URL  string `yaml:"url"`
+	File string `yaml:"file"`
+	// Format is a name registered in package format, such as "text" or "ndjson".
+	Format string `yaml:"format"`
+	// Refresh is the time between downloads. Not used for files.
+	Refresh time.Duration `yaml:"refresh"`
+	// MaxEntries refuses the whole list if it is larger.
+	MaxEntries int `yaml:"max_entries"`
+	// AllowReserved accepts private and reserved ranges. It can lock you out.
+	AllowReserved bool `yaml:"allow_reserved"`
+}
+
+// Address returns where the list comes from, as a URL. `file:` is shorthand for file://.
+func (f BlocklistFeed) Address() string {
+	if f.File != "" {
+		return source.FileURL(f.File)
+	}
+	return f.URL
+}
+
+// Limits on what all blocklist feeds together may load. They leave most of the kernel
+// maps free for automatic blocks.
+const (
+	MaxFeedEntriesV4 = 50000
+	MaxFeedEntriesV6 = 20000
+)
+
 // Config is the complete user configuration. It is deliberately flat and
 // declarative: every field has a safe default (see Default) so a minimal file only
 // needs the interface. Field names are the YAML keys.
@@ -97,6 +133,9 @@ type Config struct {
 
 	// Optional shared allow/block lists in Redis (off by default).
 	Redis Redis `yaml:"redis"`
+
+	// Public blocklists to load (none by default).
+	BlocklistFeeds []BlocklistFeed `yaml:"blocklist_feeds"`
 
 	// Per-source budgets: Normal applies in peacetime, Attack replaces it while an attack is detected.
 	Limits struct {
@@ -198,6 +237,19 @@ func Load(path string) (*Config, error) {
 	if err := dec.Decode(c); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
+	// List items do not inherit from Default(), so fill in what was left out.
+	for i := range c.BlocklistFeeds {
+		f := &c.BlocklistFeeds[i]
+		if f.Format == "" {
+			f.Format = "text"
+		}
+		if f.Refresh == 0 {
+			f.Refresh = 24 * time.Hour
+		}
+		if f.MaxEntries == 0 {
+			f.MaxEntries = 25000
+		}
+	}
 	return c, c.Validate()
 }
 
@@ -274,8 +326,52 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("redis.db must be >= 0")
 		}
 	}
+	if err := validateFeeds(c.BlocklistFeeds); err != nil {
+		return err
+	}
 	if len(c.AmpPorts) > 256 {
 		return fmt.Errorf("at most 256 amp_ports")
+	}
+	return nil
+}
+
+var feedName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+
+func validateFeeds(feeds []BlocklistFeed) error {
+	seen := map[string]bool{}
+	for i, f := range feeds {
+		bad := func(format string, a ...any) error {
+			return fmt.Errorf("blocklist_feeds[%d] (%s): %s", i, f.Name, fmt.Sprintf(format, a...))
+		}
+		if !feedName.MatchString(f.Name) {
+			return bad("name must be 1 to 63 lowercase letters, digits and -, and not start with -")
+		}
+		if f.Name == "redis" { // the Redis feed's name in the logs
+			return bad("the name redis is taken")
+		}
+		if seen[f.Name] {
+			return bad("name is used twice")
+		}
+		seen[f.Name] = true
+		if (f.URL == "") == (f.File == "") {
+			return bad("set exactly one of url and file")
+		}
+		if f.File != "" && !filepath.IsAbs(f.File) {
+			return bad("file must be an absolute path")
+		}
+		src, err := source.New(f.Address())
+		if err != nil {
+			return bad("%v", err)
+		}
+		if src.Remote() && f.Refresh < time.Hour {
+			return bad("refresh must be >= 1h")
+		}
+		if _, err := format.Get(f.Format); err != nil {
+			return bad("format %v", err)
+		}
+		if f.MaxEntries < 1 || f.MaxEntries > MaxFeedEntriesV4 {
+			return bad("max_entries must be 1..%d", MaxFeedEntriesV4)
+		}
 	}
 	return nil
 }
@@ -351,10 +447,16 @@ func SaveLastGood(src, lastGood string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(lastGood), 0o750); err != nil {
+	return WriteFileAtomic(lastGood, data)
+}
+
+// WriteFileAtomic replaces path through a temporary file and a rename, creating the
+// directory if needed.
+func WriteFileAtomic(path string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(lastGood), ".last-good-*")
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
 	if err != nil {
 		return err
 	}
@@ -370,5 +472,5 @@ func SaveLastGood(src, lastGood string) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), lastGood)
+	return os.Rename(tmp.Name(), path)
 }

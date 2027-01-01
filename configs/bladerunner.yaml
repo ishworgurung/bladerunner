@@ -205,3 +205,22 @@ redis:
   poll_interval: 10s     # how often to re-read the lists (minimum 1s)
   timeout: 2s            # give up on a network operation after this long
   max_entries: 50000     # most ranges to read per list. Allow is capped at 1000.
+
+# ---- Public blocklists ------------------------------------------------------
+# Load lists of bad networks from an https:// URL or a local file, and keep them up to
+# date. None are loaded by default. Fill in `allowlist` first: a list's publisher decides
+# what it blocks. Read the publisher's terms before you enable a list:
+#   Spamhaus DROP: https://www.spamhaus.org/drop/terms/
+# Changes here need a restart. See docs/CONFIGURATION.md for every setting.
+#
+# blocklist_feeds:
+#   - name: spamhaus-drop-v4
+#     url: https://www.spamhaus.org/drop/drop_v4.json
+#     format: ndjson       # one JSON object per line; the default is text
+#     refresh: 24h         # Spamhaus asks for no more than one download a day
+#   - name: spamhaus-drop-v6
+#     url: https://www.spamhaus.org/drop/drop_v6.json
+#     format: ndjson
+#     refresh: 24h
+#   - name: our-own-list
+#     file: /etc/bladerunner/block.txt   # one range per line; changes load by themselves

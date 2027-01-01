@@ -259,7 +259,7 @@ run_arch() {
     # Outage: kill Redis. Existing entries must stay in force (fail-open) and the
     # daemon must report the outage, but traffic handling must be unaffected.
     log "$arch: stopping Redis (simulated outage)"
-    docker stop -t 0 "$REDIS_NAME" >/dev/null
+    docker kill "$REDIS_NAME" >/dev/null   # not "stop": Redis would save its data first
     sleep "$polls"
     assert_true "$arch: daemon reports redis_up 0 during the outage" \
       retry 15 1 vm_ssh "curl -s 127.0.0.1:9199/metrics | grep -q '^bladerunner_redis_up 0'"
@@ -320,6 +320,54 @@ run_arch() {
   # Stopping the service removes the filter (the default is fail-open, not persist).
   vm_ssh 'sudo systemctl stop bladerunner'
   assert_true "$arch: stopping the service detaches XDP" vm_ssh "! ip -d link show test0 | grep -q ' xdp'"
+
+  # --- Phase 7: blocklist feeds (HTTPS and a local file), under the same service ---------
+  # The publisher is a small HTTPS server inside the guest with its own CA. The test
+  # network is private address space, hence allow_reserved.
+  log "$arch: phase 7: blocklist feeds"
+  local METRICS='curl -s 127.0.0.1:9199/metrics'
+  write_config "$VM_DIR/feeds.yaml"
+  cat >> "$VM_DIR/feeds.yaml" <<YAML
+allowlist: [$VM_SUBNET.111]
+blocklist_feeds:
+  - {name: web, url: "https://localhost:8443/list.json", format: ndjson, allow_reserved: true}
+  - {name: local, file: /etc/bladerunner/block.txt, allow_reserved: true}
+YAML
+  printf '{"cidr":"%s"}\n' "$VM_SUBNET.110/31" > "$VM_DIR/list.json"   # .110 and .111
+  printf '{"type":"metadata","records":1}\n' >> "$VM_DIR/list.json"
+  vm_scp "$VM_DIR/feeds.yaml" "$VM_DIR/list.json" "$HERE/vmtest/listd.py" "/home/$VM_USER/"
+  vm_ssh "sudo install -m 0640 ~/feeds.yaml $CFG && echo '$VM_SUBNET.112 # by hand' | sudo tee /etc/bladerunner/block.txt >/dev/null"
+  vm_ssh 'openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=localhost -addext subjectAltName=DNS:localhost -keyout ~/key.pem -out ~/cert.pem 2>/dev/null &&
+    sudo cp ~/cert.pem /usr/local/share/ca-certificates/vmtest.crt && sudo update-ca-certificates >/dev/null 2>&1'
+  vm_ssh 'nohup python3 ~/listd.py 8443 ~/cert.pem ~/key.pem ~/list.json >/tmp/listd.log 2>&1 &'
+  assert_true "$arch: test publisher answers" retry 20 1 vm_ssh 'curl -fsS https://localhost:8443/list.json >/dev/null'
+  vm_ssh 'sudo systemctl start bladerunner' || warn "$arch: service did not start"
+  assert_true "$arch: HTTPS list is loaded" retry 30 1 vm_ssh "$METRICS | grep -q '^bladerunner_list_entries{list=\"web\"} 1'"
+  send --src-ip "$VM_SUBNET".110 --sport 40030 --count 20 --pace "$PACE"
+  send --src-ip "$VM_SUBNET".111 --sport 40031 --count 20 --pace "$PACE"
+  send --src-ip "$VM_SUBNET".112 --sport 40032 --count 20 --pace "$PACE"
+  sleep "$SETTLE"
+  assert_eq "$arch: source on the HTTPS list is dropped" "$(rx_get "$VM_SUBNET".110 40030 19999)" 0
+  assert_ge "$arch: the allowlist beats the list" "$(rx_get "$VM_SUBNET".111 40031 19999)" 18
+  assert_eq "$arch: source in the local file is dropped" "$(rx_get "$VM_SUBNET".112 40032 19999)" 0
+
+  # Publisher gone, service restarted: the block must come from the cached copy.
+  vm_ssh 'pkill -f listd.py'
+  vm_ssh 'sudo systemctl restart bladerunner' || warn "$arch: service did not restart"
+  send --src-ip "$VM_SUBNET".110 --sport 40033 --count 20 --pace "$PACE"
+  send --src-ip "$VM_SUBNET".100 --sport 40034 --count 20 --pace "$PACE"
+  sleep "$SETTLE"
+  assert_eq "$arch: still dropped after a restart with the publisher offline" "$(rx_get "$VM_SUBNET".110 40033 19999)" 0
+  assert_ge "$arch: clean source passes with lists loaded" "$(rx_get "$VM_SUBNET".100 40034 19999)" 18
+  assert_eq "$arch: the publisher was asked only once" "$(vm_ssh 'grep -c "^blocklist-fetch" /tmp/listd.log')" 1
+
+  # A changed local file is applied within a minute, and the removal is logged.
+  vm_ssh "echo '$VM_SUBNET.113' | sudo tee /etc/bladerunner/block.txt >/dev/null"
+  assert_true "$arch: a changed local file is applied within a minute" \
+    retry 60 1 vm_ssh "sudo $BIN list block --pin $PIN_DIR | grep -q '$VM_SUBNET.113/32'"
+  assert_true "$arch: the removed range is logged" \
+    vm_ssh "sudo journalctl -u bladerunner --no-pager -n 60 | grep 'feed range removed' | grep -q '$VM_SUBNET.112/32'"
+  vm_ssh 'sudo systemctl stop bladerunner'
 
   if [ "$ASSERT_FAILS" -gt "$fails0" ]; then
     warn "$arch: failures: dumping daemon log"; vm_ssh 'tail -n 40 /tmp/bladerunner.log' >&2 || true

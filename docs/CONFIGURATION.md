@@ -270,6 +270,36 @@ failure behaviour and security advice are in
 | `redis.timeout` | `2s` | Limit for each network operation. At least `50ms` and no longer than `poll_interval`. |
 | `redis.max_entries` | `50000` | The most ranges to read per list, from 1 to 262144. The allow list stops at 1,000 regardless. |
 
+## Public blocklists
+
+Optional. Loads lists of bad networks and keeps them up to date. How it works, what to
+watch and how to fix problems are in [OPERATIONS.md](OPERATIONS.md#public-blocklists-optional).
+
+```yaml
+blocklist_feeds:
+  - name: spamhaus-drop-v4
+    url: https://www.spamhaus.org/drop/drop_v4.json
+    format: ndjson
+  - name: our-own-list
+    file: /etc/bladerunner/block.txt
+```
+
+| Setting | Default | What it does |
+|---|---|---|
+| `name` | required | Used in logs, metrics and the cache file name. Lowercase letters, digits and `-`. Must be unique. |
+| `url` or `file` | exactly one | Where the list comes from: an `https://` address, or the absolute path of a local file. |
+| `format` | `text` | `text`: the first word on each line, with `#` and `;` starting a comment. `ndjson`: one JSON object per line with a `cidr` field, as Spamhaus DROP uses. |
+| `refresh` | `24h` | How often to download. Minimum `1h`. Not used for files, which load within a minute of a change. |
+| `max_entries` | `25000` | Refuse the whole list if it is larger, from 1 to 50000. |
+| `allow_reserved` | `false` | Accept private and reserved ranges such as `10.0.0.0/8`. **This can lock you out.** |
+
+All lists together may hold 50,000 IPv4 and 20,000 IPv6 ranges. A list that does not fit
+is left out whole, and lists earlier in the file go first.
+
+> [!WARNING]
+> Enabling a list lets its publisher block traffic to your host. Use only lists you trust,
+> read their terms, and fill in `allowlist` first.
+
 ## Changing settings while running
 
 Edit the file, then send SIGHUP (`systemctl reload bladerunner` or
@@ -283,7 +313,7 @@ settings stay.
 | Adding to `protected`, `allowlist`, `blocklist` | Yes |
 | **Removing** from those lists | **No.** Use `bladerunner unprotect`, `unallow` or `unblock` |
 | Emptying `protected` to `[]` | Yes, everything is then defended |
-| `interface`, `mode`, `persist`, `pin_dir`, `metrics`, `detect.interval`, all of `redis` | **No.** Restart |
+| `interface`, `mode`, `persist`, `pin_dir`, `metrics`, `detect.interval`, all of `redis` and `blocklist_feeds` | **No.** Restart |
 
 > [!WARNING]
 > * A reload sets dry-run to whatever the **file** says. This undoes

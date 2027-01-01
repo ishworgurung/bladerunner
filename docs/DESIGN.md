@@ -648,7 +648,7 @@ trusted address.
 ## 8. 🚀 Lifecycle: start-up, running and shutdown
 
 Order matters when you are inserting a filter into a live network path. The
-daemon's `run` command ([main.go:125](../cmd/bladerunner/main.go#L125)) follows a strict
+daemon's `run` command ([main.go:127](../cmd/bladerunner/main.go#L127)) follows a strict
 sequence.
 
 ```mermaid
@@ -668,7 +668,7 @@ flowchart TB
 ```
 
 The important property is that the program is attached **last**
-([main.go:200](../cmd/bladerunner/main.go#L200)). From that instruction on packets are
+([main.go:203](../cmd/bladerunner/main.go#L203)). From that instruction on packets are
 being filtered, so everything they might consult must already be in place.
 
 * **Pinning** means giving each map a name in a special filesystem (`bpffs`)
@@ -923,4 +923,4 @@ own without that platform.
 | The once-per-second control loop | [engine.go:179](../internal/engine/engine.go#L179) `tick` |
 | Attack-state machine | [detector.go:45](../internal/detect/detector.go#L45) `Update` |
 | Fingerprints and heavy hitters | [fingerprint.go](../internal/detect/fingerprint.go) |
-| Start-up order and CLI | [main.go:125](../cmd/bladerunner/main.go#L125) `cmdRun` |
+| Start-up order and CLI | [main.go:127](../cmd/bladerunner/main.go#L127) `cmdRun` |

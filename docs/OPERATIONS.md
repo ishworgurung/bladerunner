@@ -226,6 +226,45 @@ YAML guard and an outage with recovery. `scripts/vmtest.sh` repeats the main
 scenarios with the real BPF maps in each VM, using a Redis on the host
 (`--no-redis` skips it).
 
+## Public blocklists (optional)
+
+Settings are in [CONFIGURATION.md](CONFIGURATION.md#public-blocklists). A list like Spamhaus
+DROP blocks networks known to be run by criminals. **It does not stop most large floods**,
+which come from infected devices on ordinary networks or from forged addresses. Replies from
+a listed network are dropped too, so this host cannot open connections to it either.
+
+**What happens when.**
+
+| Situation | Result |
+|---|---|
+| Boot | The last good copy of each list is in force before the network comes up |
+| Publisher down, slow or returning errors | Current entries stay. Retried after 5 minutes, then less and less often. If nothing could be reached at all, after 30 seconds |
+| Error page, cut-off download, or more than 5% unreadable lines | The whole new version is refused. Current entries stay |
+| Private, reserved or very broad ranges, or a range that contains an address of this host | Those entries are refused and counted. The rest load |
+| Restart | No new download before the normal time, even in a crash loop |
+
+**Exceptions.** Use `allowlist`; it always wins. `bladerunner unblock` on a listed range is
+undone within 5 minutes.
+
+**Blocks made by hand.** If you run `bladerunner block` on exactly a range that a list
+contains, the block goes away when the list drops that range. Put lasting blocks in the YAML
+`blocklist`. The daemon logs each range it removes: `feed range removed: no source lists it
+any more`.
+
+**A list shrank to less than half.** The new version is refused, in case it is a mistake. If
+it is right, delete the cached copy named in the log. The next scheduled download then accepts
+it. This does not apply to local files.
+
+**Files.** Downloads are kept in `/var/lib/bladerunner/lists` (`--lists-dir`): `<name>.cache`
+is the last good copy, and `<name>.attempt` records when the next download is allowed. Under
+systemd a local list cannot be in `/home`, because of `ProtectHome`. To stop using a local
+list, remove it from the config: an empty file is refused.
+
+**Metrics**, each with a `list` label: `bladerunner_list_up`, `bladerunner_list_entries`,
+`bladerunner_list_refused_entries`, `bladerunner_list_rejected_total` and
+`bladerunner_list_last_success_timestamp_seconds`. Alert when the last success is older than
+three days.
+
 ## 🖥️ VM tests (x86-64, aarch64, riscv64)
 
 `scripts/vmtest.sh` boots a QEMU virtual machine for each target CPU, copies the
