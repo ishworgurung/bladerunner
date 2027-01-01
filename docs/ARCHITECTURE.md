@@ -21,7 +21,7 @@ flowchart TB
 
     ring --> eng
     stats --> eng
-    eng -- "map writes, no reload" --> maps[("cfg.attack / fp_rules / block4,6")]
+    eng -- "map writes, no reload" --> maps[("cfg.attack / fp_rules / blocklist maps")]
     maps -. "read by data plane" .-> K
 ```
 
@@ -33,7 +33,8 @@ First match wins; every packet is counted under exactly one reason.
 2. Source in **allow** → pass.
 3. IPv6 ND with hop-limit 255 → pass (link-local control traffic).
 4. `protected_only` and destination not protected → pass untouched.
-5. Source in **block** (and not expired) → drop.
+5. Source in **block** (and not expired) → drop. Bitmaps let most clean packets skip this lookup;
+   the rest check a hash table of single IPv4 addresses and IPv6 /64s, then the ranges.
 6. Sanity: NULL, SYN+FIN, SYN+RST, port 0.
 7. Fragments (if enabled).
 8. UDP source port in **amp_ports** with length ≥ min.
@@ -65,7 +66,8 @@ Dry-run changes only the final return value; counters and samples are identical.
 
 | Resource | Size |
 |---|---|
-| Blocklist | 262,144 IPv4 + 65,536 IPv6 prefixes |
+| Blocklist ranges | 262,144 IPv4 + 65,536 IPv6 |
+| Blocklist single addresses | 262,144 IPv4 addresses + 262,144 IPv6 /64s (includes automatic blocks) |
 | Rate-limit state | 262,144 IPv4 + 131,072 IPv6 (source, class) buckets, LRU |
 | Fingerprint rules | 32 |
 | Amp ports | 256 |

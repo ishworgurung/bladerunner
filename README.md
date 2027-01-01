@@ -27,7 +27,7 @@ it: [docs/DESIGN.md](docs/DESIGN.md#11-why-bladerunner-is-needed).
 
 | Layer | What it does |
 |-------|--------------|
-| Static lists | Allowlist (always wins), blocklist (LPM trie, IPv4 + IPv6), TTL entries expire **in-kernel** |
+| Static lists | Allowlist (always wins), blocklist (bitmaps, hash tables and LPM tries, IPv4 + IPv6), TTL entries expire **in-kernel** |
 | Hygiene | Amplification source-port table with min-length, fragment drop, invalid TCP flags, port 0 |
 | Rate limiting | Per-source token buckets for SYN / UDP / DNS / ICMP (IPv6 per /64), two limit sets |
 | Adaptive | EWMA baseline of offered load; on attack, tighter limits are switched on atomically |

@@ -144,6 +144,10 @@ func TestLayout(t *testing.T) {
 	chk("stats", o.Stats, 4, unsafe.Sizeof(Counter{}))
 	chk("allow4", o.Allow4, unsafe.Sizeof(lpm4Key{}), unsafe.Sizeof(LPMVal{}))
 	chk("block6", o.Block6, unsafe.Sizeof(lpm6Key{}), unsafe.Sizeof(LPMVal{}))
+	chk("block4_host", o.Block4Host, 4, unsafe.Sizeof(LPMVal{}))
+	chk("block6_64", o.Block664, 8, unsafe.Sizeof(LPMVal{}))
+	chk("block4_bits", o.Block4Bits, 4, 8)
+	chk("block_meta", o.BlockMeta, 4, unsafe.Sizeof(blockMeta{}))
 	chk("amp", o.AmpPorts, 2, unsafe.Sizeof(Amp{}))
 	chk("fp_rules", o.FPRules, 4, unsafe.Sizeof(FPRule{}))
 	chk("fp_counters", o.FPCounters, 4, unsafe.Sizeof(FPCounter{}))
@@ -198,7 +202,7 @@ func TestBlockAllowTTL(t *testing.T) {
 	if r := run(t, o, pkt); r != xdpPass {
 		t.Fatalf("ttl entry must expire in-kernel: got %d", r)
 	}
-	n, _ := o.SweepExpired("block")
+	n, _ := o.SweepBlocklist()
 	if n != 1 {
 		t.Fatalf("sweep removed %d", n)
 	}

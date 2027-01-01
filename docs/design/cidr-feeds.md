@@ -2,8 +2,9 @@
 
 | | |
 |---|---|
-| **Status** | Accepted. Nothing here is implemented yet. |
+| **Status** | Accepted. Steps 1 and 2 (the blocklist lookup) are implemented; the feeds are not. |
 | **Date** | 2026-12-30 |
+| **Wording** | "Today" means the version before this design, with one prefix map per address family. |
 | **Origin** | "CIDR blocklist feeds" in [STATUS.md](../STATUS.md) |
 
 ## 1. Summary
@@ -327,7 +328,8 @@ through. So:
 * Set the bits before adding an entry. Clear a bit only when neither the hash table nor the prefix map
   has anything left in that /24, including a wider range that covers it.
 * The daemon and the CLI both change the blocklist. Every change goes through one shared function that
-  holds a file lock from the first bit update to the last map update.
+  holds a file lock from the first bit update to the last map update. The lock is on the pin directory,
+  because the systemd sandbox leaves the daemon few other places it can share with the CLI.
 * If a process dies half-way, the order above can leave only a leftover bit. The daemon's regular sweep
   of expired entries clears leftover bits, under the same lock.
 * `bladerunner list block` and the sweep must read both the hash table and the prefix map.
@@ -357,8 +359,8 @@ send a clean packet to the exact lookup. It can never block one.
   which is 65,536 bits. Anything wider, which only the YAML or the CLI can add, sets the whole range bitmap.
 * Because entries can share a bit, removing one entry never clears its bit directly. The regular sweep
   recomputes both bitmaps from the hash table and the prefix map, under the lock.
-* The hash uses a random seed chosen at load and kept in a pinned map for the CLI, so an attacker cannot
-  work out which addresses share a bit.
+* The hash multiplies by a random odd number, chosen at load and kept in a pinned map for the CLI. An
+  attacker cannot work out in advance which addresses share a bit.
 
 Measured on 2027-01-01 in a virtual machine (one vCPU, Core i9-12900K, kernel 7.4-rc7), median time per
 lookup. This is a much faster machine than the one in sections 5.7 and 5.8, so compare columns, not tables.
@@ -374,9 +376,25 @@ Ranges were random, /29 to /48:
 | Listed by a range | 5,000 | 262,144 | 175 ns | 127 ns | 188 ns | 89 ns |
 
 All four gave the same number of matches in every test. At most 1.7% of clean addresses needed the exact
-lookup. The test used random keys, timed the lookup alone, and left out the hash seed, which adds one
-instruction per bitmap. With 5,000 ranges and only 1,000 /64s, traffic near or inside a listed range was
-about 5 ns slower than today (84 ns against 79 ns).
+lookup. The test used random keys, timed the lookup alone, and used a fixed hash multiplier, which costs
+the same as a random one. With 5,000 ranges and only 1,000 /64s, traffic near or inside a listed range was about 5 ns slower than today (84 ns against 79 ns).
+
+### 5.10 Result on the real program
+
+Measured on 2027-01-01 with `BenchmarkBlocklist`, in the same virtual machine as section 5.9. It times the
+**whole XDP program** on packets from 32,768 different sources, with 1,768 ranges plus 200,000 IPv4
+addresses or 60,000 IPv6 /64s loaded. Median of three runs:
+
+| Traffic | Before | After |
+|---|---|---|
+| IPv4, not listed | 289 ns | 130 ns |
+| IPv4, listed | 334 ns | 213 ns |
+| IPv6, not listed | 226 ns | 126 ns |
+| IPv6, listed | 231 ns | 162 ns |
+
+Every time includes the cost of starting each test run, so the real ratio is better than it looks. With
+every hash table full and 50,000 ranges, a sweep holds the lock for about 0.8 seconds. New blocks wait
+for that long, but packets do not.
 
 ## 6. Configuration
 

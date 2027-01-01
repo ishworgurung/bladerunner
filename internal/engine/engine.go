@@ -149,7 +149,10 @@ func (e *Engine) Run(ctx context.Context) error {
 		case now := <-tick.C:
 			e.tick(now)
 		case <-sweep.C:
-			n, _ := e.o.SweepExpired("block")
+			n, err := e.o.SweepBlocklist()
+			if err != nil {
+				e.log.Warn("blocklist sweep", "err", err)
+			}
 			if n > 0 {
 				e.log.Info("swept expired blocks", "n", n)
 			}

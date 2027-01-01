@@ -29,6 +29,8 @@ in production.
 * `--persist`: the program stays attached (link pinned) with the last config.
   An attack flag left on keeps the tight limits; TTL rules age out. Remove with
   `bladerunner detach`.
+  Run it with the old binary before upgrading too: a newer CLI cannot always manage
+  the maps of an older version.
 
 ## 🔄 Reload
 

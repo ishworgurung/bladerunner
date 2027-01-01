@@ -145,6 +145,24 @@ struct bladerunner_lpm_val {
 };
 
 /*
+ * Blocklist bitmaps (see docs/design/cidr-feeds.md, sections 5.8 and 5.9). Each
+ * holds 2^24 bits, stored as 2^18 64-bit words (2 MiB). A clear bit proves that a
+ * source is not blocked; a set bit only means "do the exact lookup".
+ *
+ * HASH CONTRACT: the IPv6 bitmaps are indexed by the top 24 bits of
+ * key * block_mul (mod 2^64). hashBit() in internal/bpf/blocklist.go must match.
+ */
+#define BLADERUNNER_BITMAP_BITS 24
+#define BLADERUNNER_BITMAP_WORDS (1U << (BLADERUNNER_BITMAP_BITS - 6))
+
+/* Blocklist state shared by the daemon and the CLI. Not read by the data plane. */
+struct bladerunner_block_meta {
+	__u64 mul;   /* copy of block_mul, so the CLI computes the same bit positions */
+	__u32 dirty; /* 1 = a bitmap may hold leftover bits; the next sweep rebuilds them */
+	__u32 _pad;
+};
+
+/*
  * Amplification-port table value. Key is the UDP SOURCE port (e.g. 123 for NTP
  * replies, 11211 for memcached). A packet is dropped when its L3 length is at
  * least min_len; this lets small legitimate replies through while dropping the

@@ -115,6 +115,15 @@ type LPMVal struct {
 	_         uint32
 }
 
+// blockMeta mirrors struct bladerunner_block_meta (16 bytes): blocklist state shared
+// by the daemon and the CLI. Mul is the IPv6 bitmap hash multiplier. Dirty is 1 when a
+// bitmap may hold leftover bits.
+type blockMeta struct {
+	Mul   uint64
+	Dirty uint32
+	_     uint32
+}
+
 // Amp mirrors struct bladerunner_amp (4 bytes): MinLen is the L3 length at/above which a reflector-port packet is dropped.
 // Amp mirrors struct bladerunner_amp (4 bytes).
 type Amp struct {
