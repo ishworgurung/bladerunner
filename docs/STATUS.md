@@ -97,9 +97,12 @@ version, not later additions:
 
 - **Identity.** A join token works once and expires. The agent swaps it for its own client
   certificate, which can be revoked. Both sides check certificates (mTLS).
-- **Signed content.** Agents verify the signature on configs and binaries before using them. The
-  signing key for binaries is kept off the central control plane, so breaking into it is not
-  enough to run new code on the hosts.
+- **Signed content.** Agents verify signatures before using anything. The central control plane
+  signs configs itself. Binaries and [CVE guards](design/cve-guards/README.md#7-keys-and-signatures)
+  are code, so people sign them with keys it never holds. Breaking into it is not enough to run
+  new code on the hosts.
+- **Strong login.** Single sign-on or passkeys for the dashboard, which is reachable only from an
+  internal network or VPN. Risky actions ask for an extra confirmation.
 - **No remote shell.** Agents accept only the fixed actions in the table above.
 - **The host has the last word.** The local YAML can lock settings. Local allowlist entries
   cannot be removed centrally, and the agent always keeps the central control plane's own address
@@ -127,7 +130,8 @@ version, not later additions:
 - [ ] 3. **Config for hosts and groups.** Versions, signatures, gradual rollout, automatic undo,
   roles and audit log.
 - [ ] 4. **Lists and feeds.** Central download and distribution.
-- [ ] 5. **Dashboard.** Until then, steps 2 to 4 are used through the API.
+- [ ] 5. **Dashboard: the rest.** Steps 2 to 4 each bring their own web pages, on the same API that
+  scripts use. What remains here is the live view of attacks across hosts.
 - [ ] 6. **Install and upgrade.** Join command, signed binaries, rollback. Measure first how long a
   host is unfiltered during the restart, and whether `--persist` closes that gap.
 - [ ] 7. **Scale test** with thousands of simulated agents, including all of them reconnecting after
@@ -148,6 +152,7 @@ version, not later additions:
 - [ ] **Hash-chained audit log** of every rule, block and config change.
 - [ ] **Least-privilege run mode.** Document and test running as a non-root user with `CAP_BPF`, `CAP_NET_ADMIN`, `CAP_PERFMON`; restrict the pin directory.
 - [ ] **Signed rule bundles** that the daemon verifies before loading.
+- [ ] **CVE guards (designed, not built).** Name a CVE, and get a small signed eBPF program that drops the packets exploiting it: written by an AI in a microVM, tested in a separate VM, approved by a person. It works only for attacks that show, unencrypted, in a single packet, so nothing inside HTTPS, SSH or a VPN. Order: guards on a single server, then steps 2 and 3 of the central control plane, then the builder, then central rollout. Design: [design/cve-guards](design/cve-guards/README.md).
 - [ ] **Boot-time unit: verify at a real boot.** The unit and its last-known-good fallback are built and tested; what remains is enabling it in a VM, rebooting, and checking from `systemd-analyze critical-chain` and the interface that the filter attaches before the network target. Also decide whether to add a `--persist` variant.
 - [ ] **SPDX SBOM** attached to each release archive; optional OpenTelemetry export.
 - [ ] **Redis extras.** Feed the `protect` list from Redis, publish this host's auto-blocks back, and use Redis pub/sub so changes apply instantly instead of at the next poll. Signed entries would remove the trust risk of a shared Redis.
