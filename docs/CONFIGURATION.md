@@ -42,7 +42,7 @@ Checks run in this order. The first one that decides wins.
 | 3 | Source is trusted | `allowlist` | pass | `allow` |
 | 4 | IPv6 neighbour discovery | always on | pass | `exempt` |
 | 5 | Destination is not one you defend | `protected` | pass | `unprotected` |
-| 6 | Source is blocked | `blocklist`, `blocklist_feeds`, `heavy_hitter`, `redis`, CLI | drop | `blocklist` |
+| 6 | Source is blocked | `blocklist`, `blocklist_feeds`, `blocklist_countries`, `heavy_hitter`, `redis`, CLI | drop | `blocklist` |
 | 7 | Impossible TCP flags or port 0 | `sanity` | drop | `invalid` |
 | 8 | IP fragment | `drop_fragments` | drop | `fragment` |
 | 9 | Reflection attack reply | `amp_ports` | drop | `amp_port` |
@@ -292,15 +292,59 @@ blocklist_feeds:
 | `url` or `file` | exactly one | Where the list comes from: an `https://` address without a user name or password, or the absolute path of a local file. |
 | `format` | `text` | `text`: the first word on each line, with `#` and `;` starting a comment. `ndjson`: one JSON object per line with a `cidr` field, as Spamhaus DROP uses. |
 | `refresh` | `24h` | How often to download. Minimum `1h`. Not used for files, which load within a minute of a change. |
-| `max_entries` | `25000` | Refuse the whole list if it is larger, from 1 to 50000. |
+| `max_entries` | `25000` | Refuse the whole list if it is larger, from 1 to 150000. |
 | `allow_reserved` | `false` | Accept private and reserved ranges such as `10.0.0.0/8`. **This can lock you out.** |
 
-All lists together may hold 50,000 IPv4 and 20,000 IPv6 ranges. A list that does not fit
-is left out whole, and lists earlier in the file go first.
+All lists and blocked countries together may hold 150,000 IPv4 and 40,000 IPv6 ranges. A list
+that does not fit is left out whole. Lists go first, in the order of the file, then countries.
 
 > [!WARNING]
 > Enabling a list lets its publisher block traffic to your host. Use only lists you trust,
 > read their terms, and fill in `allowlist` first.
+
+## Blocking countries
+
+Optional. Drops everything sent from the address ranges of a country.
+
+```yaml
+blocklist_countries: [kp]      # two-letter codes; kp is North Korea
+```
+
+Or from the command line, which takes effect within seconds, survives restarts and does not
+change the config file:
+
+```sh
+sudo bladerunner country block kp
+sudo bladerunner country list
+sudo bladerunner country unblock kp
+```
+
+A country in the config file can only be unblocked there.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `blocklist_countries` | `[]` | Countries to block, as ISO 3166-1 alpha-2 codes: see [ipdeny.com](https://www.ipdeny.com/countries/) or [codes.txt](../internal/country/codes.txt). The United Kingdom is `gb`. |
+| `country_source.ipv4` | ipdeny.com | Where the IPv4 ranges come from: an `https://` or `file://` address in which `{cc}` stands for the code in lower case. |
+| `country_source.ipv6` | ipdeny.com | The same for IPv6. `""` blocks IPv4 only. If the publisher has no IPv6 list for a country, that is not an error. |
+| `country_source.format` | `text` | As `format` above. |
+
+To use another provider, or ranges you export yourself, change both addresses:
+
+```yaml
+country_source:
+  ipv4: file:///etc/bladerunner/geo/{cc}-v4.txt
+  ipv6: file:///etc/bladerunner/geo/{cc}-v6.txt
+```
+
+> [!WARNING]
+> * **Replies are dropped too.** This host can no longer reach servers in a blocked country:
+>   think of package mirrors, DNS servers and APIs.
+> * **You can lock yourself out.** The `allowlist` always wins, so put your own address there
+>   first. `country block` refuses to cut off the SSH session it is run from, unless you add
+>   `--force`. Nothing checks this for countries in the config file.
+> * **It is approximate.** The lists mostly say where a range is registered. VPNs, proxies and
+>   cloud servers get around it, and some people elsewhere are blocked by mistake.
+> * Read the provider's terms before you rely on it.
 
 ## Changing settings while running
 
@@ -311,11 +355,14 @@ settings stay.
 | Change | Applied by a reload? |
 |---|---|
 | `limits`, `rate_limit`, `sanity`, `drop_fragments`, `amp_ports`, `sample_rate` | Yes |
-| `detect` (except `interval`), `fingerprint`, `heavy_hitter` | Yes |
-| Adding to `protected`, `allowlist`, `blocklist` | Yes |
-| **Removing** from those lists | **No.** Use `bladerunner unprotect`, `unallow` or `unblock`. A range that Redis or a blocklist feed also lists stays |
-| Emptying `protected` to `[]` | Yes, everything is then defended |
-| `interface`, `mode`, `persist`, `pin_dir`, `metrics`, `detect.interval`, all of `redis` and `blocklist_feeds` | **No.** Restart |
+| `detect`, `fingerprint`, `heavy_hitter` | Yes |
+| `protected`, `allowlist`, `blocklist`: adding and removing | Yes. A range that Redis, a blocklist feed or a blocked country also lists stays |
+| `redis`, `blocklist_feeds`, `blocklist_countries`, `country_source` | Yes. A feed whose address changed keeps its old entries until the new list has arrived |
+| `interface`, `mode`, `persist`, `pin_dir`, `metrics` | **No.** Restart. The log names the ones that changed |
+
+Ranges added with `bladerunner block`, `allow` or `protect` are not in the file, so a reload leaves
+them alone. The exception is a range that was in the file as well: taking it out of the file
+removes it.
 
 > [!WARNING]
 > * A reload sets dry-run to whatever the **file** says. This undoes

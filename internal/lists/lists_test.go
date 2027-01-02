@@ -286,6 +286,8 @@ func TestBadDownloadsKeepTheOldEntries(t *testing.T) {
 				}
 			}
 		}, day},
+		{"too many requests", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(429) }, soon},
+		{"gone", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(404) }, day},
 		{"server error", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(503) }, soon},
 		{"forbidden", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(403) }, day},
 		{"redirect to http", func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, plain.URL, http.StatusFound) }, soon},
@@ -496,14 +498,14 @@ func TestSharedCapacityGoesInConfigOrder(t *testing.T) {
 	file := func(name string, from, n int) config.BlocklistFeed {
 		var b strings.Builder
 		for i := from; i < from+n; i++ {
-			fmt.Fprintf(&b, "20.%d.%d.0/24\n", i/256, i%256)
+			fmt.Fprintf(&b, "%d.%d.%d.0/24\n", 20+i>>16, i>>8&255, i&255)
 		}
 		p := filepath.Join(dir, name)
 		_ = os.WriteFile(p, []byte(b.String()), 0o600)
-		return config.BlocklistFeed{Name: name, File: p, MaxEntries: 50000}
+		return config.BlocklistFeed{Name: name, File: p, MaxEntries: config.MaxFeedEntriesV4}
 	}
-	e := start(t, t.TempDir(), file("a", 0, 30000), file("b", 30000, 25000), file("c", 60000, 1000))
-	if a, b, c := e.lists[0].active, e.lists[1].active, e.lists[2].active; a != 30000 || b != 0 || c != 1000 {
+	e := start(t, t.TempDir(), file("a", 0, 90000), file("b", 90000, 70000), file("c", 160000, 1000))
+	if a, b, c := e.lists[0].active, e.lists[1].active, e.lists[2].active; a != 90000 || b != 0 || c != 1000 {
 		t.Errorf("a=%d b=%d c=%d", a, b, c)
 	}
 }
@@ -553,5 +555,140 @@ func TestErrorText(t *testing.T) {
 	var se *source.Error
 	if errors.As(err, &se) {
 		t.Error("a bad address is not a fetch error")
+	}
+}
+
+// ---- changing the lists while running
+
+func (e *env) set(t *testing.T, feeds ...config.BlocklistFeed) {
+	t.Helper()
+	for i := range feeds {
+		f := &feeds[i]
+		f.Format, f.MaxEntries, f.Refresh = "text", max(f.MaxEntries, 1000), 24*time.Hour
+	}
+	if err := e.SetFeeds(feeds); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (e *env) entries() int { e.mu.Lock(); defer e.mu.Unlock(); return len(e.k) }
+
+func (e *env) wait(t *testing.T, what string, n int) {
+	t.Helper()
+	for i := 0; i < 250 && e.entries() != n; i++ {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if e.entries() != n {
+		t.Fatalf("%s: %d entries, want %d\n%s", what, e.entries(), n, e.log)
+	}
+}
+
+func TestSetFeedsWhileRunning(t *testing.T) {
+	p, q := publish(t, body(nets(100))), publish(t, body("30.0.0.0/24\n"))
+	e := start(t, t.TempDir())
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { e.Run(ctx); close(done) }()
+
+	a, b := config.BlocklistFeed{Name: "a", URL: p.URL}, config.BlocklistFeed{Name: "b", URL: q.URL}
+	e.set(t, a)
+	e.wait(t, "added", 100)
+	e.set(t, b, a)
+	e.wait(t, "second one added", 101)
+	if p.hits.Load() != 1 {
+		t.Errorf("an unchanged list was downloaded %d times", p.hits.Load())
+	}
+	e.set(t, b)
+	if e.entries() != 1 {
+		t.Errorf("%d entries right after removing a list", e.entries())
+	}
+	if s := e.log.String(); strings.Contains(s, "feed range removed") || !strings.Contains(s, `msg="blocklist feed removed" feed=a entries=100`) {
+		t.Errorf("removal should be one line:\n%s", s)
+	}
+	// Back again: from the cached copy, at once, without asking the publisher.
+	e.set(t, b, a)
+	if e.entries() != 101 || p.hits.Load() != 1 {
+		t.Errorf("re-added: %d entries, %d downloads", e.entries(), p.hits.Load())
+	}
+	// A new address keeps the old entries until the new list is there.
+	release := make(chan struct{})
+	q.serve(func(w http.ResponseWriter, _ *http.Request) { <-release; io.WriteString(w, nets(7)) })
+	e.set(t, config.BlocklistFeed{Name: "a", URL: q.URL})
+	if e.entries() != 100 {
+		t.Errorf("new address: %d entries while downloading", e.entries())
+	}
+	close(release)
+	e.wait(t, "new address", 7)
+	// Settings that refuse the current version take effect too.
+	e.lists[0].stop()
+	c := e.lists[0].cfg
+	c.MaxEntries = 5
+	if err := e.SetFeeds([]config.BlocklistFeed{c}); err != nil || e.entries() != 0 {
+		t.Errorf("max_entries: err %v, %d entries", err, e.entries())
+	}
+	if err := e.SetFeeds([]config.BlocklistFeed{{Name: "x", URL: "ftp://x"}}); err == nil || len(e.lists) != 1 {
+		t.Error("a bad feed must change nothing")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not stop")
+	}
+}
+
+// A list left out for lack of room comes in as soon as there is room.
+func TestRoomIsReused(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "big")
+	var big strings.Builder
+	for i := 0; i < config.MaxFeedEntriesV4; i++ {
+		fmt.Fprintf(&big, "%d.%d.%d.0/24\n", 40+i>>16, i>>8&255, i&255)
+	}
+	_ = os.WriteFile(path, []byte(big.String()), 0o600)
+	p := publish(t, body(nets(10)))
+	feeds := []config.BlocklistFeed{{Name: "big", File: path, MaxEntries: config.MaxFeedEntriesV4}, {Name: "small", URL: p.URL}}
+	if _, err := Prefetch(context.Background(), dir, []config.BlocklistFeed{{Name: "small", URL: p.URL, Format: "text", MaxEntries: 100, Refresh: 24 * time.Hour}}); err != nil {
+		t.Fatal(err)
+	}
+	e := start(t, dir, feeds...)
+	if s := e.Status()["small"]; s.IPv4 != 0 || !strings.Contains(s.Err, "does not fit") {
+		t.Errorf("%+v", s)
+	}
+	e.set(t, config.BlocklistFeed{Name: "small", URL: p.URL})
+	if s := e.Status()["small"]; s.IPv4 != 10 || s.Err != "" || p.hits.Load() != 1 {
+		t.Errorf("%+v after %d downloads", s, p.hits.Load())
+	}
+}
+
+func TestPrefetchAndOptional(t *testing.T) {
+	p := publish(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v4" {
+			io.WriteString(w, "175.45.176.0/22\n")
+			return
+		}
+		w.WriteHeader(404)
+	})
+	dir := t.TempDir()
+	feeds := []config.BlocklistFeed{{Name: "v4", URL: p.URL + "/v4"}, {Name: "v6", URL: p.URL + "/v6", Optional: true}}
+	for i := range feeds {
+		feeds[i].Format, feeds[i].MaxEntries, feeds[i].Refresh = "text", 10, 24*time.Hour
+	}
+	for range 2 { // the second time everything comes from disk
+		got, err := Prefetch(context.Background(), dir, feeds)
+		if err != nil || len(got["v4"]) != 1 || len(got["v6"]) != 0 {
+			t.Fatalf("%v %v", got, err)
+		}
+	}
+	e := start(t, dir, feeds...)
+	if !e.has("175.45.176.0/22") || !e.Status()["v6"].Ready || p.hits.Load() != 2 || strings.Contains(e.log.String(), "WARN") {
+		t.Errorf("entries %v, %d downloads\n%s", e.k, p.hits.Load(), e.log)
+	}
+	// Not optional: a missing list is an error, and is not asked for again at once.
+	must := config.BlocklistFeed{Name: "must", URL: p.URL + "/x", Format: "text", MaxEntries: 10, Refresh: 24 * time.Hour}
+	for _, want := range []string{"404", "next try"} {
+		if _, err := Prefetch(context.Background(), dir, []config.BlocklistFeed{must}); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("err = %v, want %q", err, want)
+		}
 	}
 }

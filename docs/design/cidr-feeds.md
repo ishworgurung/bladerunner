@@ -284,7 +284,8 @@ whole filter. This cost is why the lookup in section 5.8 is part of this design.
 **Limits for the first version:**
 
 * Per list: `max_entries`, default 25,000.
-* All lists together: 50,000 IPv4 and 20,000 IPv6. A list that would exceed this is refused whole, in
+* All lists together: 50,000 IPv4 and 20,000 IPv6 (since raised to 150,000 and 40,000 to make room
+  for blocked countries). A list that would exceed this is refused whole, in
   config order, so the result is predictable. This leaves about 212,000 IPv4 entries for everything else.
 
 ### 5.8 The IPv4 blocklist lookup
@@ -440,8 +441,7 @@ blocklist_feeds:
 
 The example config file shows the Spamhaus lists commented out, with a link to the publisher's terms.
 
-As with `redis`, changes need a restart in the first version. The contents of a local file
-are picked up without one.
+Changes apply on a reload. The contents of a local file are picked up without one.
 
 ## 7. When things go wrong
 

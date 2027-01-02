@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/logo.png" alt="bladerunner" width="280">
+  <img src="docs/logo-wordmark.svg" alt="bladerunner: XDP, eBPF, netsec" width="520">
 </p>
 
 # 🛡️ bladerunner
@@ -29,6 +29,7 @@ it: [docs/DESIGN.md](docs/DESIGN.md#11-why-bladerunner-is-needed).
 |-------|--------------|
 | Static lists | Allowlist (always wins), blocklist (bitmaps, hash tables and LPM tries, IPv4 + IPv6), TTL entries expire **in-kernel** |
 | Public blocklists | Optional. Spamhaus DROP, FireHOL-style or your own lists from HTTPS or a file, checked before use and kept for the next boot |
+| Countries | Optional. Drop a whole country from the config or with `bladerunner country block kp` |
 | Hygiene | Amplification source-port table with min-length, fragment drop, invalid TCP flags, port 0 |
 | Rate limiting | Per-source token buckets for SYN / UDP / DNS / ICMP (IPv6 per /64), two limit sets |
 | Adaptive | EWMA baseline of offered load; on attack, tighter limits are switched on atomically |

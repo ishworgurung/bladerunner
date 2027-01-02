@@ -369,6 +369,57 @@ YAML
     vm_ssh "sudo journalctl -u bladerunner --no-pager -n 60 | grep 'feed range removed' | grep -q '$VM_SUBNET.112/32'"
   vm_ssh 'sudo systemctl stop bladerunner'
 
+  # --- Phase 8: a reload removes what left the config, and whole countries ----------------
+  # Country lists come from local files here, so no real publisher is contacted. The source
+  # addresses are made up by the sender, like all others in this test.
+  log "$arch: phase 8: full reload and countries"
+  local KP=175.45.176 CLI="sudo $BIN country --pin $PIN_DIR"
+  write_config "$VM_DIR/country.yaml"
+  sed -i "s/^blocklist: .*/blocklist: [$VM_SUBNET.101, $VM_SUBNET.120]/" "$VM_DIR/country.yaml"
+  cat >> "$VM_DIR/country.yaml" <<YAML
+country_source: {ipv4: "file:///etc/bladerunner/geo/{cc}-v4", ipv6: "file:///etc/bladerunner/geo/{cc}-v6"}
+blocklist_feeds:
+  - {name: local, file: /etc/bladerunner/block.txt, allow_reserved: true}
+YAML
+  vm_scp "$VM_DIR/country.yaml" "/home/$VM_USER/"
+  vm_ssh "sudo install -m 0640 ~/country.yaml $CFG && sudo mkdir -p /etc/bladerunner/geo && echo $KP.0/22 | sudo tee /etc/bladerunner/geo/kp-v4 >/dev/null"
+  vm_ssh 'sudo systemctl start bladerunner' || warn "$arch: service did not start"
+  send --src-ip "$VM_SUBNET".120 --sport 40040 --count 20 --pace "$PACE"
+  send --src-ip "$VM_SUBNET".113 --sport 40041 --count 20 --pace "$PACE"
+  send --src-ip "$KP.5" --sport 40042 --count 20 --pace "$PACE"
+  sleep "$SETTLE"
+  assert_eq "$arch: both blocklist entries are in force" "$(rx_get "$VM_SUBNET".120 40040 19999)" 0
+  assert_eq "$arch: the feed is in force" "$(rx_get "$VM_SUBNET".113 40041 19999)" 0
+  assert_ge "$arch: a source in the country passes before it is blocked" "$(rx_get "$KP.5" 40042 19999)" 18
+
+  # Take one blocklist entry and the whole feed out of the file, and reload.
+  vm_ssh "sudo sed -i -e 's/, $VM_SUBNET.120//' -e '/^blocklist_feeds:/,\$d' $CFG && sudo systemctl reload bladerunner"
+  assert_true "$arch: reload is applied" \
+    retry 20 1 vm_ssh "sudo journalctl -u bladerunner --no-pager -n 30 | grep -q 'config reloaded'"
+  send --src-ip "$VM_SUBNET".120 --sport 40043 --count 20 --pace "$PACE"
+  send --src-ip "$VM_SUBNET".113 --sport 40044 --count 20 --pace "$PACE"
+  send --src-ip "$VM_SUBNET".101 --sport 40045 --count 20 --pace "$PACE"
+  sleep "$SETTLE"
+  assert_ge "$arch: an entry removed from the file passes after a reload" "$(rx_get "$VM_SUBNET".120 40043 19999)" 18
+  assert_ge "$arch: a feed removed from the file passes after a reload" "$(rx_get "$VM_SUBNET".113 40044 19999)" 18
+  assert_eq "$arch: an entry still in the file stays blocked" "$(rx_get "$VM_SUBNET".101 40045 19999)" 0
+
+  assert_true "$arch: refuses to cut off the SSH session that asks" \
+    vm_ssh "sudo env SSH_CONNECTION='$KP.9 1 10.0.0.1 22' $BIN country block kp --pin $PIN_DIR 2>&1 | grep -q 'cut off your SSH session'"
+  assert_true "$arch: country block works" vm_ssh "$CLI block kp | grep -q 'kp (North Korea) blocked: 1 IPv4'"
+  send --src-ip "$KP.5" --sport 40046 --count 20 --pace "$PACE"
+  sleep "$SETTLE"
+  assert_eq "$arch: a source in the blocked country is dropped" "$(rx_get "$KP.5" 40046 19999)" 0
+  vm_ssh 'sudo systemctl restart bladerunner' || warn "$arch: service did not restart"
+  send --src-ip "$KP.5" --sport 40047 --count 20 --pace "$PACE"
+  sleep "$SETTLE"
+  assert_eq "$arch: the country is still blocked after a restart" "$(rx_get "$KP.5" 40047 19999)" 0
+  assert_true "$arch: country unblock works" vm_ssh "$CLI unblock kp | grep -q unblocked"
+  send --src-ip "$KP.5" --sport 40048 --count 20 --pace "$PACE"
+  sleep "$SETTLE"
+  assert_ge "$arch: the country passes again" "$(rx_get "$KP.5" 40048 19999)" 18
+  vm_ssh 'sudo systemctl stop bladerunner'
+
   if [ "$ASSERT_FAILS" -gt "$fails0" ]; then
     warn "$arch: failures: dumping daemon log"; vm_ssh 'tail -n 40 /tmp/bladerunner.log' >&2 || true
   fi
