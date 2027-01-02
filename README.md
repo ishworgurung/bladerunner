@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/logo.png" alt="bladerunner" width="280">
+  <img src="docs/logo-wordmark.svg" alt="bladerunner: XDP, eBPF, netsec" width="520">
 </p>
 
 # 🛡️ bladerunner
