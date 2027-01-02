@@ -145,3 +145,23 @@ func TestRemovalLogIsCapped(t *testing.T) {
 		t.Fatalf("%d removals named:\n%s", n, s[max(0, len(s)-300):])
 	}
 }
+
+// A range leaves the YAML file: it must go, unless a feed lists it too.
+func TestRelease(t *testing.T) {
+	r, k, log := setup()
+	k.m[a], k.m[b] = 0, 0 // put there by the engine
+	r.Update("x", "block", entries{a: time.Hour})
+	for _, p := range []netip.Prefix{a, b} {
+		if err := r.Release("block", p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	k.want(t, "the feed's entry takes over", a, true, 59*time.Minute, time.Hour)
+	k.want(t, "nobody lists it", b, false, 0, 0)
+	log.Reset()
+	r.Drop("x", "block")
+	k.want(t, "source removed", a, false, 0, 0)
+	if log.Len() != 0 {
+		t.Errorf("Drop named ranges: %s", log)
+	}
+}

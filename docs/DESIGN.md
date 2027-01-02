@@ -679,9 +679,9 @@ being filtered, so everything they might consult must already be in place.
   pinned and stays active with the last settings, and temporary entries age
   out on their own. `bladerunner detach` removes it.
 * **Reload.** `SIGHUP` re-reads the YAML and re-applies it
-  ([`Apply`](../internal/engine/engine.go#L87)). It only adds and updates. It
-  never removes a prefix, so a mistaken edit cannot silently unblock an
-  address. Removal is an explicit command.
+  ([`Reload`](../internal/engine/engine.go#L146)). New entries go in before old
+  ones come out, and a prefix that a feed also lists becomes the feed's. Every
+  removal is logged. Entries made with the CLI are not touched.
 * **Observability.** A Prometheus-format endpoint on localhost exposes the
   counters, the attack flag, offered and baseline load and per-rule hit
   counts. They come straight from the kernel maps, so they stay correct even

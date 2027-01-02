@@ -99,6 +99,41 @@ func (s *set) want(p netip.Prefix, now time.Time) (best expiry, ok bool) {
 // permanent. It returns how many kernel writes failed; those are retried by the next
 // update of the same range, or by Repair.
 func (r *Reconciler) Update(source, name string, entries map[netip.Prefix]time.Duration) (failed int) {
+	return r.update(source, name, entries, true)
+}
+
+// Drop withdraws everything a source lists in one set, because the operator removed the
+// source. The caller logs that once, so the ranges are not named one by one.
+func (r *Reconciler) Drop(source, name string) (failed int) {
+	return r.update(source, name, nil, false)
+}
+
+// Release handles a range that is no longer in the YAML file. If a source lists it, the
+// entry becomes that source's; otherwise it is removed.
+func (r *Reconciler) Release(name string, p netip.Prefix) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	s, now := r.set(name), time.Now()
+	e, ok := s.want(p, now)
+	if !ok {
+		if err := r.sink.DelPrefix(name, p); err != nil {
+			return err
+		}
+		delete(s.installed, p)
+		return nil
+	}
+	var ttl time.Duration
+	if !e.IsZero() {
+		ttl = e.Sub(now)
+	}
+	if err := r.sink.PutPrefix(name, p, ttl); err != nil {
+		return err
+	}
+	s.installed[p] = e
+	return nil
+}
+
+func (r *Reconciler) update(source, name string, entries map[netip.Prefix]time.Duration, logEach bool) (failed int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := time.Now()
@@ -138,13 +173,13 @@ func (r *Reconciler) Update(source, name string, entries map[netip.Prefix]time.D
 				r.log.Warn("feed: delete failed", "list", name, "prefix", p, "source", source, "err", err)
 				continue
 			}
-			if removed++; removed <= maxRemovalLogs {
+			if removed++; logEach && removed <= maxRemovalLogs {
 				r.logRemoval(name, p, source, !was.IsZero() && was.Before(now.Add(time.Second)))
 			}
 		}
 		delete(s.installed, p)
 	}
-	if removed > maxRemovalLogs {
+	if logEach && removed > maxRemovalLogs {
 		r.log.Warn("feed ranges removed: more than can be logged one by one",
 			"list", name, "source", source, "not_shown", removed-maxRemovalLogs)
 	}

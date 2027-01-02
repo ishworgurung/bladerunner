@@ -8,11 +8,14 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
 
 	"github.com/ishworgurung/bladerunner/internal/bpf"
+	"github.com/ishworgurung/bladerunner/internal/country"
 	"github.com/ishworgurung/bladerunner/internal/lists/format"
 	"github.com/ishworgurung/bladerunner/internal/lists/source"
 )
@@ -79,7 +82,40 @@ type BlocklistFeed struct {
 	MaxEntries int `yaml:"max_entries"`
 	// AllowReserved accepts private and reserved ranges. It can lock you out.
 	AllowReserved bool `yaml:"allow_reserved"`
+	// Optional: if the publisher has no such list, that means "nothing to block" and is
+	// not a failure. Only country lists use it.
+	Optional bool `yaml:"-"`
 }
+
+// CountrySource says where the ranges of a country come from. {cc} in an address stands
+// for the two-letter country code in lower case. The addresses may be https:// or file://.
+type CountrySource struct {
+	IPv4 string `yaml:"ipv4" json:"ipv4"`
+	// IPv6 may be empty: then only IPv4 is blocked.
+	IPv6   string `yaml:"ipv6" json:"ipv6"`
+	Format string `yaml:"format" json:"format"`
+}
+
+// Feeds returns the blocklist feeds that together hold one country.
+func (s CountrySource) Feeds(code string) []BlocklistFeed {
+	feed := func(family, url string, limit int) BlocklistFeed {
+		return BlocklistFeed{Name: CountryFeedName(code, family), URL: strings.ReplaceAll(url, "{cc}", code),
+			Format: s.Format, Refresh: 24 * time.Hour, MaxEntries: limit}
+	}
+	out := []BlocklistFeed{feed("v4", s.IPv4, MaxFeedEntriesV4)}
+	if s.IPv6 != "" {
+		v6 := feed("v6", s.IPv6, MaxFeedEntriesV6)
+		v6.Optional = true
+		out = append(out, v6)
+	}
+	return out
+}
+
+// CountryFeedName is the name of a country's feed in logs, metrics and the cache. family
+// is "v4" or "v6".
+func CountryFeedName(code, family string) string { return "country-" + code + "-" + family }
+
+var countryFeed = regexp.MustCompile(`^country-[a-z]{2}-v[46]$`)
 
 // Address returns where the list comes from, as a URL. `file:` is shorthand for file://.
 func (f BlocklistFeed) Address() string {
@@ -92,8 +128,8 @@ func (f BlocklistFeed) Address() string {
 // Limits on what all blocklist feeds together may load. They leave most of the kernel
 // maps free for automatic blocks.
 const (
-	MaxFeedEntriesV4 = 50000
-	MaxFeedEntriesV6 = 20000
+	MaxFeedEntriesV4 = 150000
+	MaxFeedEntriesV6 = 40000
 )
 
 // Config is the complete user configuration. It is deliberately flat and
@@ -136,6 +172,10 @@ type Config struct {
 
 	// Public blocklists to load (none by default).
 	BlocklistFeeds []BlocklistFeed `yaml:"blocklist_feeds"`
+
+	// Countries whose address ranges are blocked, as two-letter codes.
+	BlocklistCountries []string      `yaml:"blocklist_countries"`
+	CountrySource      CountrySource `yaml:"country_source"`
 
 	// Per-source budgets: Normal applies in peacetime, Attack replaces it while an attack is detected.
 	Limits struct {
@@ -197,6 +237,11 @@ func Default() *Config {
 		Any: Limit{0, 0}, SYN: Limit{200, 400}, UDP: Limit{2000, 4000},
 		DNS: Limit{200, 400}, ICMP: Limit{20, 40},
 	}
+	c.CountrySource = CountrySource{
+		IPv4:   "https://www.ipdeny.com/ipblocks/data/aggregated/{cc}-aggregated.zone",
+		IPv6:   "https://www.ipdeny.com/ipv6/ipaddresses/aggregated/{cc}-aggregated.zone",
+		Format: "text",
+	}
 	c.Redis = Redis{Addr: "127.0.0.1:6379", PasswordEnv: "BLADERUNNER_REDIS_PASSWORD",
 		KeyPrefix: "bladerunner", PollInterval: 10 * time.Second, Timeout: 2 * time.Second, MaxEntries: 50000}
 	c.Detect.Interval = time.Second
@@ -250,7 +295,27 @@ func Load(path string) (*Config, error) {
 			f.MaxEntries = 25000
 		}
 	}
+	for i, code := range c.BlocklistCountries {
+		var err error
+		if c.BlocklistCountries[i], err = country.Parse(code); err != nil {
+			return nil, fmt.Errorf("blocklist_countries: %w", err)
+		}
+	}
 	return c, c.Validate()
+}
+
+// Feeds returns everything to load: blocklist_feeds, then blocklist_countries, then the
+// extra countries. Earlier ones go first when the shared capacity runs out.
+func (c *Config) Feeds(extra []string) []BlocklistFeed {
+	out := slices.Clone(c.BlocklistFeeds)
+	seen := map[string]bool{}
+	for _, code := range slices.Concat(c.BlocklistCountries, extra) {
+		if !seen[code] {
+			seen[code] = true
+			out = append(out, c.CountrySource.Feeds(code)...)
+		}
+	}
+	return out
 }
 
 // prefixes parses CIDRs or bare addresses (a bare address becomes /32 or /128).
@@ -329,6 +394,9 @@ func (c *Config) Validate() error {
 	if err := validateFeeds(c.BlocklistFeeds); err != nil {
 		return err
 	}
+	if err := c.CountrySource.validate(); err != nil {
+		return fmt.Errorf("country_source: %w", err)
+	}
 	if len(c.AmpPorts) > 256 {
 		return fmt.Errorf("at most 256 amp_ports")
 	}
@@ -336,6 +404,24 @@ func (c *Config) Validate() error {
 }
 
 var feedName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+
+func (s CountrySource) validate() error {
+	for key, u := range map[string]string{"ipv4": s.IPv4, "ipv6": s.IPv6} {
+		if u == "" && key == "ipv6" {
+			continue
+		}
+		if !strings.Contains(u, "{cc}") {
+			return fmt.Errorf("%s must contain {cc}, which stands for the country code", key)
+		}
+		if _, err := source.New(strings.ReplaceAll(u, "{cc}", "kp")); err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+	}
+	if _, err := format.Get(s.Format); err != nil {
+		return fmt.Errorf("format %w", err)
+	}
+	return nil
+}
 
 func validateFeeds(feeds []BlocklistFeed) error {
 	seen := map[string]bool{}
@@ -348,6 +434,9 @@ func validateFeeds(feeds []BlocklistFeed) error {
 		}
 		if f.Name == "redis" { // the Redis feed's name in the logs
 			return bad("the name redis is taken")
+		}
+		if countryFeed.MatchString(f.Name) {
+			return bad("the name is taken by blocklist_countries: use that, or another name")
 		}
 		if seen[f.Name] {
 			return bad("name is used twice")

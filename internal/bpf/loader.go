@@ -13,6 +13,7 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
+	"github.com/cilium/ebpf/ringbuf"
 	"github.com/cilium/ebpf/rlimit"
 	"golang.org/x/sys/unix"
 )
@@ -219,6 +220,9 @@ func expiry(ttl time.Duration) uint64 {
 	}
 	return NowNS() + uint64(ttl)
 }
+
+// SampleReader opens the ring buffer of sampled packets.
+func (o *Objects) SampleReader() (*ringbuf.Reader, error) { return ringbuf.NewReader(o.Samples) }
 
 // SetConfig writes the single config entry (key 0). The whole struct is replaced; callers read-modify-write.
 func (o *Objects) SetConfig(c Config) error {

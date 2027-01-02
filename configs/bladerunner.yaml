@@ -211,7 +211,7 @@ redis:
 # date. None are loaded by default. Fill in `allowlist` first: a list's publisher decides
 # what it blocks. Read the publisher's terms before you enable a list:
 #   Spamhaus DROP: https://www.spamhaus.org/drop/terms/
-# Changes here need a restart. See docs/CONFIGURATION.md for every setting.
+# See docs/CONFIGURATION.md for every setting.
 #
 # blocklist_feeds:
 #   - name: spamhaus-drop-v4
@@ -224,3 +224,14 @@ redis:
 #     refresh: 24h
 #   - name: our-own-list
 #     file: /etc/bladerunner/block.txt   # one range per line; changes load by themselves
+
+# ---- Countries --------------------------------------------------------------
+# Drop everything from the address ranges of these countries (two-letter codes). Replies to
+# this host are dropped too. Put your own address in `allowlist` first. The same is possible
+# while running: bladerunner country block kp
+#
+# The codes are ISO 3166-1 alpha-2, in upper or lower case. To look one up:
+#   https://www.ipdeny.com/countries/  (the countries the default provider has lists for)
+#   internal/country/codes.txt         (every code bladerunner accepts, in the source tree)
+#
+# blocklist_countries: [kp]   # North Korea

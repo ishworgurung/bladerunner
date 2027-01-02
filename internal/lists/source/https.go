@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/url"
@@ -88,7 +89,13 @@ func (s *httpsSource) Fetch(ctx context.Context, have string) (Result, error) {
 		return Result{Unchanged: true}, nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		return Result{}, &Error{Err: fmt.Errorf("server answered %d", resp.StatusCode), Wait: resp.StatusCode < 500}
+		err := fmt.Errorf("server answered %d", resp.StatusCode)
+		if resp.StatusCode == http.StatusNotFound {
+			err = fmt.Errorf("server answered 404: %w", fs.ErrNotExist)
+		}
+		// "Too many requests" is about the last minutes, not about this list, so it is
+		// retried with back-off like a server error.
+		return Result{}, &Error{Err: err, Wait: resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests}
 	}
 	body, err := ReadLimited(resp.Body)
 	if err != nil {

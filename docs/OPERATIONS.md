@@ -32,6 +32,9 @@ allocated in full at start. That way, adding a block during an attack cannot fai
 memory. Blocked ranges add to this as they are loaded, and the daemon's own memory is extra. The
 sizes are fixed, so allow for this on small servers and in VMs.
 
+With the lists completely full (150,000 IPv4 and 40,000 IPv6 ranges), a test VM used about 126 MB
+more than with none: 28 MB in the kernel and the rest in the daemon.
+
 ## 🔌 Persist vs. fail-open
 
 * default: XDP detaches when `bladerunner run` exits → **traffic flows unfiltered**.
@@ -44,11 +47,11 @@ sizes are fixed, so allow for this on small servers and in VMs.
 
 ## 🔄 Reload
 
-`SIGHUP` re-reads the YAML: limits, amp ports, detector settings and new
-prefixes apply; **prefixes removed from the file are not removed** from the
-maps (use `bladerunner unblock` / `unallow` / `unprotect`). Some settings need a
-restart, and a reload also resets dry-run to the file's value and restarts
-learning: see [Changing settings while running](CONFIGURATION.md#changing-settings-while-running).
+`SIGHUP` re-reads the YAML and makes the running filter match it, **including
+what was removed**: prefixes, blocklist feeds, countries and the Redis
+connection. Prefixes added with the CLI stay. A file with an error is rejected
+and changes nothing. A few settings need a restart, and a reload also resets
+dry-run to the file's value and restarts learning: see [Changing settings while running](CONFIGURATION.md#changing-settings-while-running).
 
 ## 🚀 Running as a service (systemd)
 
@@ -236,8 +239,8 @@ is authoritative: entries it no longer has are withdrawn.
 
 **Metrics:** `bladerunner_redis_up`, `_syncs_total`, `_sync_errors_total`,
 `_invalid_keys_total`, `_truncated_total`, `_apply_errors_total`,
-`_last_sync_timestamp_seconds` and `_entries{list}`. The connection settings
-cannot be changed by SIGHUP; restart the daemon for those.
+`_last_sync_timestamp_seconds` and `_entries{list}`. Changed connection
+settings apply on a reload (SIGHUP). The old entries stay until the new server has been read.
 
 **Tests.** `go test ./internal/feed` starts a real Redis in Docker (or uses
 `BLADERUNNER_TEST_REDIS=host:port`) and covers sync, TTLs, removal, bad keys, the
@@ -283,6 +286,19 @@ list, remove it from the config: an empty file is refused.
 `bladerunner_list_refused_entries`, `bladerunner_list_rejected_total` and
 `bladerunner_list_last_success_timestamp_seconds`. Alert when the last success is older than
 three days.
+
+## Blocked countries (optional)
+
+Settings and warnings are in [CONFIGURATION.md](CONFIGURATION.md#blocking-countries). Each country
+is two blocklist feeds named `country-<code>-v4` and `country-<code>-v6`, so everything in the
+section above applies: the daily refresh, the cached copies, the safety checks and the metrics.
+
+* `bladerunner country block` downloads and checks the ranges itself, then saves the country in
+  `countries.json` in the lists directory. The daemon notices within a second. If the download
+  fails, nothing changes.
+* If the daemon runs with another `--lists-dir` or `pin_dir`, pass the same `--lists-dir` and `--pin`.
+* `bladerunner country list` shows how many ranges are in force, and the problem if there is one.
+* ipdeny.com allows about 20 downloads a minute. Lists it turns away are retried after 5 minutes.
 
 ## 🖥️ VM tests (x86-64, aarch64, riscv64)
 

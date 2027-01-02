@@ -202,10 +202,46 @@ func TestBlocklistFeeds(t *testing.T) {
 		"relative file":  "- {name: a, file: l}\n",
 		"unknown format": "- {name: a, file: /l, format: xml}\n",
 		"fast refresh":   "- {name: a, url: 'https://example.net/l', refresh: 5m}\n",
-		"too many":       "- {name: a, file: /l, max_entries: 50001}\n",
+		"too many":       "- {name: a, file: /l, max_entries: 150001}\n",
+		"country name":   "- {name: country-kp-v4, file: /l}\n",
 		"typo":           "- {name: a, file: /l, allow_reservd: true}\n",
 	} {
 		if _, err := load(item); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+func TestCountries(t *testing.T) {
+	// "no" is Norway: YAML must not read it as false.
+	c, err := Load(write(t, "blocklist_countries: [KP, no]\nblocklist_feeds: [{name: own, file: /l}]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, f := range c.Feeds([]string{"kp", "aq"}) { // kp is in both places: once is enough
+		names = append(names, f.Name)
+	}
+	if got := strings.Join(names, " "); got != "own country-kp-v4 country-kp-v6 country-no-v4 country-no-v6 country-aq-v4 country-aq-v6" {
+		t.Errorf("feeds: %s", got)
+	}
+	f := c.Feeds(nil)
+	if f[1].URL != "https://www.ipdeny.com/ipblocks/data/aggregated/kp-aggregated.zone" || f[1].Optional || !f[2].Optional {
+		t.Errorf("%+v %+v", f[1], f[2])
+	}
+	c, err = Load(write(t, "blocklist_countries: [kp]\ncountry_source: {ipv4: 'file:///geo/{cc}.txt', ipv6: ''}\n"))
+	if err != nil || len(c.Feeds(nil)) != 1 || c.Feeds(nil)[0].URL != "file:///geo/kp.txt" {
+		t.Errorf("own source: %v %+v", err, c)
+	}
+	for name, y := range map[string]string{
+		"country name": "blocklist_countries: [korea]\n",
+		"uk":           "blocklist_countries: [uk]\n",
+		"no {cc}":      "country_source: {ipv4: 'https://example.net/kp'}\n",
+		"plain http":   "country_source: {ipv4: 'http://example.net/{cc}'}\n",
+		"no ipv4":      "country_source: {ipv4: ''}\n",
+		"bad format":   "country_source: {format: xml}\n",
+	} {
+		if _, err := Load(write(t, y)); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
 	}

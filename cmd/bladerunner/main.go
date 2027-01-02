@@ -28,7 +28,6 @@ import (
 	"github.com/ishworgurung/bladerunner/internal/bpf"
 	"github.com/ishworgurung/bladerunner/internal/config"
 	"github.com/ishworgurung/bladerunner/internal/engine"
-	"github.com/ishworgurung/bladerunner/internal/feed"
 	"github.com/ishworgurung/bladerunner/internal/lists"
 	"github.com/ishworgurung/bladerunner/internal/metrics"
 	"github.com/ishworgurung/bladerunner/internal/reconcile"
@@ -60,6 +59,9 @@ usage: bladerunner <command> [flags]
   protect PREFIX     destinations to defend (with protected-only mode)
   unprotect PREFIX
   list block|allow|protect
+  country block CODE... [--force]   drop a whole country, e.g. kp (survives restarts)
+  country unblock CODE...
+  country list       blocked countries and how many ranges each has
   rules              active fingerprint rules and their counters
   dryrun on|off      toggle dry-run live
   detach             remove pins/link left by a --persist run
@@ -89,6 +91,8 @@ func main() {
 		err = cmdPrefix(cmd, args)
 	case "list":
 		err = cmdList(args)
+	case "country":
+		err = cmdCountry(args)
 	case "rules":
 		err = withObjs(args, cmdRules)
 	case "dryrun":
@@ -141,7 +145,7 @@ func cmdRun(args []string) error {
 	// Command-line flags override the YAML file; the result is re-validated below.
 	persist := fs.Bool("persist", false, "keep XDP attached if the daemon exits")
 	lastGood := fs.String("last-good", "", "file holding the last known-good config: used if -c fails to load, and updated after a good start")
-	listsDir := fs.String("lists-dir", "/var/lib/bladerunner/lists", "where downloaded blocklist feeds are kept between runs")
+	listsDir := fs.String("lists-dir", defaultListsDir, "where downloaded blocklist feeds and blocked countries are kept between runs")
 	waitIface := fs.Duration("wait-iface", 0, "wait up to this long for the interface to appear (early boot)")
 	fs.Parse(args)
 
@@ -154,6 +158,7 @@ func cmdRun(args []string) error {
 		log.Error("config rejected: running with the LAST KNOWN-GOOD copy instead; fix the config file",
 			"config", *cfgPath, "last_good", *lastGood)
 	}
+	fromFile := *cfg // without the command-line overrides, to compare with at a reload
 	if *iface != "" {
 		cfg.Interface = *iface
 	}
@@ -208,11 +213,11 @@ func cmdRun(args []string) error {
 	// cannot undo each other's entries. Files and cached lists load now, before attach;
 	// downloads start later, once the filter is running.
 	rec := reconcile.New(o, log, eng.StaticPrefixes)
-	lf, err := lists.New(cfg.BlocklistFeeds, *listsDir, rec, log)
+	feeds, err := newFeedSet(cfg, *listsDir, rec, log)
 	if err != nil {
 		return err
 	}
-	lf.LoadLocal()
+	feeds.mgr.LoadLocal()
 	// Pin so the CLI can reach this instance. On failure, clean up partial pins.
 	if err := o.Pin(cfg.PinDir); err != nil {
 		bpf.Unpin(cfg.PinDir)
@@ -264,27 +269,23 @@ func cmdRun(args []string) error {
 	defer sdNotify("STOPPING=1")
 
 	go rec.Run(ctx)
-	if len(cfg.BlocklistFeeds) > 0 {
-		go lf.Run(ctx)
-	}
+	go feeds.mgr.Run(ctx)
+	go feeds.watch(ctx)
 
 	// Optional Redis feed of shared allow/block lists. The connection is lazy, so an
 	// unreachable Redis never stops the daemon from starting (fail-open).
-	var rfeed *feed.Feed
-	if cfg.Redis.Enabled {
-		rfeed, err = feed.NewShared(cfg.Redis, rec, log)
-		if err != nil {
-			return err
-		}
-		defer rfeed.Close()
-		go rfeed.Run(ctx)
-		log.Info("redis feed enabled", "addr", cfg.Redis.Addr, "prefix", cfg.Redis.KeyPrefix, "poll", cfg.Redis.PollInterval)
+	rfeed := &redisFeed{ctx: ctx, rec: rec, log: log}
+	firstRedis, err := rfeed.prepare(cfg.Redis)
+	if err != nil {
+		return err
 	}
+	rfeed.use(cfg.Redis, firstRedis)
+	defer rfeed.close()
 
 	// Optional Prometheus endpoint, bound to localhost by default.
 	if cfg.Metrics != "" {
 		mux := http.NewServeMux()
-		mux.Handle("/metrics", metricsHandler(eng, rfeed, lf))
+		mux.Handle("/metrics", metricsHandler(eng, rfeed, feeds.mgr))
 		srv := &http.Server{Addr: cfg.Metrics, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 		go func() {
 			if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -295,7 +296,7 @@ func cmdRun(args []string) error {
 		log.Info("metrics", "addr", cfg.Metrics)
 	}
 
-	// SIGHUP: re-read the YAML and re-apply it live without detaching.
+	// SIGHUP: re-read the YAML and make the running filter match it, without detaching.
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
 	go func() {
@@ -305,17 +306,33 @@ func cmdRun(args []string) error {
 				log.Error("reload rejected", "err", err)
 				continue
 			}
-			// Interface, mode, persist, pin dir, the redis connection and the blocklist feeds cannot change live.
-			nc.Interface, nc.Mode, nc.Persist, nc.PinDir, nc.Redis = cfg.Interface, cfg.Mode, cfg.Persist, cfg.PinDir, cfg.Redis
-			nc.BlocklistFeeds = cfg.BlocklistFeeds
-			if err := eng.Reload(nc); err != nil {
-				log.Error("reload failed", "err", err)
+			if names := needRestart(&fromFile, nc); len(names) > 0 {
+				log.Warn("these changed settings only take effect after a restart", "settings", names)
+			}
+			// Everything that can fail because of the new settings comes before the first change.
+			nextRedis, err := rfeed.prepare(nc.Redis)
+			if err != nil {
+				log.Error("reload rejected", "err", err)
+				continue
+			}
+			// The engine first: new allowlist entries must be in force before new lists are.
+			removed, err := eng.Reload(nc, rec.Release)
+			if err != nil {
+				log.Error("reload failed: the config is only partly applied; reload again to finish", "err", err)
+				if nextRedis != nil {
+					nextRedis.Close()
+				}
+				continue
+			}
+			rfeed.use(nc.Redis, nextRedis)
+			if err := feeds.reload(nc); err != nil {
+				log.Error("reload failed: blocklist feeds not changed", "err", err)
 				continue
 			}
 			if err := config.SaveLastGood(*cfgPath, *lastGood); err != nil {
 				log.Warn("could not save the last known-good config", "path", *lastGood, "err", err)
 			}
-			log.Info("config reloaded (prefixes are added, never removed; use `bladerunner unblock`)")
+			log.Info("config reloaded", "removed", removed)
 		}
 	}()
 
@@ -512,7 +529,7 @@ func cmdPrefix(cmd string, args []string) error {
 			return err
 		}
 		if set == "block" {
-			fmt.Fprintln(os.Stderr, "note: a range that a feed lists comes back within minutes; to except it for good, add it to the allowlist")
+			fmt.Fprintln(os.Stderr, "note: a range that a feed or a blocked country lists comes back within minutes; to except it for good, add it to the allowlist")
 		}
 		return nil
 	}
@@ -616,12 +633,10 @@ func cmdDetach(args []string) error {
 }
 
 // metricsHandler exposes the engine's collector over HTTP.
-func metricsHandler(e *engine.Engine, f *feed.Feed, l *lists.Manager) http.Handler {
+func metricsHandler(e *engine.Engine, f *redisFeed, l *lists.Manager) http.Handler {
 	return metricsHTTP(func() *metrics.Set {
 		m := e.Collect()
-		if f != nil {
-			f.Collect(m)
-		}
+		f.Collect(m)
 		l.Collect(m)
 		return m
 	})

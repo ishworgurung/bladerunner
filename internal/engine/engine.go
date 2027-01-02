@@ -33,21 +33,37 @@ type activeRule struct {
 	expires time.Time
 }
 
+// kernel is the part of *bpf.Objects the engine uses; tests replace it.
+type kernel interface {
+	GetConfig() (bpf.Config, error)
+	SetConfig(bpf.Config) error
+	PutPrefix(set string, p netip.Prefix, ttl time.Duration) error
+	SetAmpPorts(map[uint16]uint16) error
+	SetFPRules([]bpf.FPRule, func(*bpf.Config)) error
+	ReadStats() ([bpf.NStat]bpf.Counter, error)
+	ReadFPCounters(n int) ([]bpf.FPCounter, error)
+	SweepBlocklist() (int, error)
+	SampleReader() (*ringbuf.Reader, error)
+}
+
 // Engine owns all control-plane state. The mutex serialises three goroutines:
 // the ring-buffer sampler (many Observe calls), the tick loop (analysis + map
 // writes) and the metrics scrape. Map writes happen only while holding mu, which
 // also makes read-modify-write of the single config entry race-free.
 type Engine struct {
 	cfg *config.Config
-	o   *bpf.Objects
+	o   kernel
 	log *slog.Logger
 
 	// mu guards everything below it.
-	mu    sync.Mutex
-	det   *detect.Detector
-	fp    *detect.Fingerprinter
-	hh    *detect.HeavyHitters
-	rules map[detect.Tuple]*activeRule
+	mu sync.Mutex
+	// applied holds the YAML prefixes that are in the kernel, by set, so that a reload
+	// knows which ones to take out again.
+	applied map[string]map[netip.Prefix]bool
+	det     *detect.Detector
+	fp      *detect.Fingerprinter
+	hh      *detect.HeavyHitters
+	rules   map[detect.Tuple]*activeRule
 	// order[i] is the tuple installed in kernel slot i; used to label per-rule metrics.
 	order []detect.Tuple // order of rules as installed (index = kernel slot)
 	// last/lastAt: previous counter snapshot, for computing a rate over the tick.
@@ -59,11 +75,16 @@ type Engine struct {
 	autoBlocks  uint64
 	rulesPushed uint64
 	attacks     uint64
+
+	intervalChanged chan time.Duration
 }
 
 // New builds an engine around an already-loaded program.
-func New(cfg *config.Config, o *bpf.Objects, log *slog.Logger) *Engine {
-	e := &Engine{cfg: cfg, o: o, log: log, rules: map[detect.Tuple]*activeRule{}}
+func New(cfg *config.Config, o *bpf.Objects, log *slog.Logger) *Engine { return newEngine(cfg, o, log) }
+
+func newEngine(cfg *config.Config, o kernel, log *slog.Logger) *Engine {
+	e := &Engine{cfg: cfg, o: o, log: log, rules: map[detect.Tuple]*activeRule{},
+		applied: map[string]map[netip.Prefix]bool{}, intervalChanged: make(chan time.Duration, 1)}
 	e.build()
 	return e
 }
@@ -80,23 +101,30 @@ func (e *Engine) build() {
 	e.hh = detect.NewHeavyHitters(c.HeavyHitter.PPS, c.HeavyHitter.Windows, c.SampleRate)
 }
 
-// Apply pushes the static configuration into the kernel. It is idempotent and is
-// also what a SIGHUP reload runs: it adds and updates, it never removes (removal
-// of a prefix is an explicit CLI action so a bad edit cannot silently unblock).
+// sets are the prefix sets a config file can fill.
+var sets = []string{"protect", "allow", "block"}
+
+// Apply pushes the static configuration into the kernel. It adds and updates; Reload
+// also removes. Prefixes go in before the config entry, so that "only defend these
+// destinations" is never switched on while the list of destinations is still empty.
 // The config entry is read first so runtime fields (FPN, Attack) are preserved.
 func (e *Engine) Apply() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	prev, _ := e.o.GetConfig()
-	if err := e.o.SetConfig(e.cfg.BPF(prev)); err != nil {
-		return fmt.Errorf("config: %w", err)
-	}
-	for _, set := range []string{"protect", "allow", "block"} {
+	for _, set := range sets {
+		if e.applied[set] == nil {
+			e.applied[set] = map[netip.Prefix]bool{}
+		}
 		for _, p := range e.cfg.Prefixes(set) {
 			if err := e.o.PutPrefix(set, p, 0); err != nil {
 				return fmt.Errorf("%s %s: %w", set, p, err)
 			}
+			e.applied[set][p] = true
 		}
+	}
+	prev, _ := e.o.GetConfig()
+	if err := e.o.SetConfig(e.cfg.BPF(prev)); err != nil {
+		return fmt.Errorf("config: %w", err)
 	}
 	return e.o.SetAmpPorts(e.cfg.AmpPorts)
 }
@@ -109,20 +137,66 @@ func (e *Engine) StaticPrefixes(set string) []netip.Prefix {
 	return e.cfg.Prefixes(set)
 }
 
-// Reload swaps in a new config and re-applies it. Detector and baseline state restart.
-func (e *Engine) Reload(c *config.Config) error {
+// Reload swaps in a new config, adds what is new in it, and then takes out the prefixes
+// that earlier versions had and this one does not. remove must take one prefix out of a
+// set, unless something else still wants it there. Prefixes added with the CLI are not in
+// any config file, so they stay. Detector and baseline state restart.
+//
+// If Reload fails, calling it again with any config finishes the work.
+func (e *Engine) Reload(c *config.Config, remove func(set string, p netip.Prefix) error) (removed int, err error) {
 	e.mu.Lock()
 	e.cfg = c
 	e.build()
 	e.mu.Unlock()
-	return e.Apply()
+	if err := e.Apply(); err != nil {
+		return 0, err
+	}
+	select { // replace a value that Run has not picked up yet
+	case <-e.intervalChanged:
+	default:
+	}
+	e.intervalChanged <- c.Detect.Interval
+
+	var errs []error
+	for _, set := range sets {
+		for _, p := range e.stale(set) {
+			// Without e.mu: remove takes the reconciler's lock, which is held when the
+			// reconciler calls StaticPrefixes.
+			if err := remove(set, p); err != nil {
+				errs = append(errs, fmt.Errorf("remove %s %s: %w", set, p, err))
+				continue
+			}
+			e.mu.Lock()
+			delete(e.applied[set], p)
+			e.mu.Unlock()
+			removed++
+			e.log.Info("no longer in the config: removed", "list", set, "prefix", p)
+		}
+	}
+	return removed, errors.Join(errs...)
+}
+
+// stale returns the applied prefixes of one set that the current config does not have.
+func (e *Engine) stale(set string) (out []netip.Prefix) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	keep := map[netip.Prefix]bool{}
+	for _, p := range e.cfg.Prefixes(set) {
+		keep[p] = true
+	}
+	for p := range e.applied[set] {
+		if !keep[p] {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // Run blocks until ctx is cancelled. It starts the sampler goroutine, then drives
 // the analysis loop on a ticker and a slower housekeeping loop on another.
 // Run blocks until ctx is done.
 func (e *Engine) Run(ctx context.Context) error {
-	rd, err := ringbuf.NewReader(e.o.Samples)
+	rd, err := e.o.SampleReader()
 	if err != nil {
 		return fmt.Errorf("ringbuf: %w", err)
 	}
@@ -146,6 +220,8 @@ func (e *Engine) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return nil
+		case d := <-e.intervalChanged:
+			tick.Reset(d)
 		case now := <-tick.C:
 			e.tick(now)
 		case <-sweep.C:
